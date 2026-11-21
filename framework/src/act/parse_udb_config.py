@@ -28,15 +28,27 @@ if TYPE_CHECKING:
     from act.config import Config
 
 
-def write_udb_outputs(udb_config_file: Path, env_dir: Path, udb_version: str) -> None:
+def write_udb_outputs(
+    udb_config_file: Path,
+    env_dir: Path,
+    udb_version: str,
+    experimental_defines: tuple[str, ...] = (),
+) -> None:
     """Configure UDB for one config and write its C header, SystemVerilog header and extension list.
 
     udb_version is only in the args so that a new UDB version makes the outputs stale.
+    The macros in experimental_defines, for the experimental extensions and parameters that UDB does not define,
+    are added before the include guard ends.
     """
     arch = riscv_udb.Database.bundled().configure(udb_config_file)
     # generate_config_header runs arch.check() and fails if the config is not valid.
-    (env_dir / "rvtest_config.h").write_text(generate_config_header(arch, "c"))
-    (env_dir / "rvtest_config.svh").write_text(generate_config_header(arch, "sv"))
+    c_header = env_dir / "rvtest_config.h"
+    sv_header = env_dir / "rvtest_config.svh"
+    c_header.write_text(generate_config_header(arch, "c"))
+    sv_header.write_text(generate_config_header(arch, "sv"))
+    if experimental_defines:
+        _add_experimental_defines(c_header, experimental_defines, svh=False)
+        _add_experimental_defines(sv_header, experimental_defines, svh=True)
     (env_dir / "extensions.txt").write_text("".join(f"{ext.name}\n" for ext in arch.possible_extensions))
 
 
@@ -54,7 +66,9 @@ def prepare_dut_outputs(configs: list[Config], workdir: Path, jobs: int, verbose
         tasks.append(
             BuildTask(
                 outputs=(env_dir / "rvtest_config.h", env_dir / "rvtest_config.svh", env_dir / "extensions.txt"),
-                action=PythonAction(write_udb_outputs, (cfg.udb_config, env_dir, riscv_udb.__version__)),
+                action=PythonAction(
+                    write_udb_outputs, (cfg.udb_config, env_dir, riscv_udb.__version__, cfg.experimental_defines)
+                ),
                 extra_inputs=(cfg.udb_config,),
                 label=f"UDB outputs ({cfg.name})",
             )
@@ -88,6 +102,17 @@ def get_config_params(udb_config_file: Path) -> dict[str, int | bool | str | lis
 
 def get_implemented_extensions(extension_list_file: Path) -> frozenset[str]:
     return frozenset(extension_list_file.read_text().splitlines())
+
+
+def _add_experimental_defines(header: Path, names: tuple[str, ...], *, svh: bool) -> None:
+    """Define names in a UDB-generated header, before the #endif or `endif of its include guard."""
+    note = "Experimental extensions and parameters from test_config.yaml, which UDB does not define"
+    directive = "`define" if svh else "#define"
+    block = [f"// {note}" if svh else f"/* {note} */", *(f"{directive} {name}" for name in names), ""]
+    lines = header.read_text().splitlines()
+    guard_end = "`endif" if svh else "#endif"
+    end = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].startswith(guard_end)), len(lines))
+    header.write_text("\n".join([*lines[:end], *block, *lines[end:]]) + "\n")
 
 
 # TODO: Generate Sail config file from UDB
