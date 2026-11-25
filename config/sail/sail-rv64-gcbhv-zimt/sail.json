@@ -1078,6 +1078,9 @@
         "CONTEXT": "CSRBit_ReadOnlyZero",
         "P1P13": "CSRBit_ReadOnlyZero",
         "SRMCFG": "CSRBit_ReadOnlyZero",
+        // Zimt (experimental), at bit 53, a placeholder: with def_pkg::RV_ZIMT, "riscv_pkg::MSTATEEN0_MT" is in
+        // the write mask of mstateen0 and "riscv_pkg::HSTATEEN0_MT" in that of hstateen0 (csr_bsc.sv)
+        "MT": "CSRBit_Writable",
         "FCSR": "CSRBit_ReadOnlyZero",
         "C": "CSRBit_ReadOnlyZero"
       },
@@ -1097,6 +1100,7 @@
         "ENVCFG": "CSRBit_Writable",
         "CSRIND": "CSRBit_ReadOnlyZero",
         "CONTEXT": "CSRBit_ReadOnlyZero",
+        "MT": "CSRBit_Writable",
         "FCSR": "CSRBit_ReadOnlyZero",
         "C": "CSRBit_ReadOnlyZero"
       },
@@ -1125,100 +1129,70 @@
     "Svvptc": {
       "supported": false
     },
+    // Sargantana has no Sdtrig: this configuration supports its mcontrol6 triggers (with breakpoints delegatable
+    // through medeleg[3], as in Sargantana, so with the interrupt enables for reentrancy) for the cases of
+    // Zimt_Sm_trigger, which no Sargantana configuration runs.
     "Sdtrig": {
-      "supported": false,
-      // `breakpoint_reentrancy` must be one of the below strings:
-      // . `Use_tcontrol`: use the `mte` and `mpte` bits in the `tcontrol` CSR (this also makes the `tcontrol` CSR available)
-      // . `Use_interrupt_enables`: use `mstatus.MIE` and the `SIE` bits in `sstatus` and `vsstatus`
-      // . `No_reentrancy_support`: no specific support for reentrancy
-      // Note: `Use_tcontrol` hardwires medeleg[3] to 0, which breaks the
-      // `sbreak` test in `riscv-tests`.
-      "breakpoint_reentrancy": "No_reentrancy_support",
+      "supported": true,
+      "num_triggers": 4,
+      "breakpoint_reentrancy": "Use_interrupt_enables",
       "tcontrol": { "supported": false },
-      "etrigger": {
-        "supported": false,
-        // A bit set to 1 in this value specifies that the
-        // corresponding exception is supported by the trigger.
-        // Triggers for reserved exceptions are not supported.  This
-        // value is ignored when `etrigger` is not supported.
-        "supported_exceptions": { "len": "xlen", "value": "0" }
-      },
-      // The context widths must be valid (up to 14 and 32) even when the CSRs are not supported.
+      "mcontext": { "supported": false },
       "hcontext": { "supported": false, "width": 14 },
-      // Triggers
-      "icount": {
-        "supported": false,
-        "count_hardwired_one": false,
-        // Whether a `tdata1` write to an `icount` trigger with
-        // `count`=1 also makes it pending when that write's instruction
-        // matches the trigger.
-        "self_write_sets_pending": false
-      },
-      "itrigger": {
-        "supported": false,
-        // A bit set to 1 in this value specifies that the
-        // corresponding interrupt is supported by the trigger.
-        // Triggers for reserved interrupts are not supported.  This
-        // value is ignored when `itrigger` is not supported.
-        "supported_interrupts": { "len": "xlen", "value": "0" }
-      },
-      "mcontrol6": {
-        "supported": false,
-        // If `mcontrol6` is supported, this value needs to be in the range
-        // 0 < `maskmax6` < XLEN.
-        "maskmax6": 63,
-        // Whether an address selection matches all the accessed addresses.
-        // If set to `false`, it matches only the lowest address.
-        "address_select_matches_all_addresses": true,
-        // Maximum length of a chain. This cannot exceed the number of
-        // triggers.  A value of 0 implies chains are not supported.
-        "max_chain_length": 4,
-        "supported_address_access_sizes": {
-          "bits8": true,
-          "bits16": true,
-          "bits32": true,
-          "bits48": true,
-          "bits64": true,
-          "bits128": true
-        },
-        "supported_data_access_sizes": {
-          "bits8": true,
-          "bits16": true,
-          "bits32": true,
-          "bits48": true,
-          "bits64": true
+      "scontext": { "supported": false, "width": 32 },
+      "triggers": [
+        {
+          "mcontrol6": {
+            "maskmax6": 63,
+            "address_select_matches_all_addresses": true,
+            "supported_address_access_sizes": {
+              "bits8": true,
+              "bits16": true,
+              "bits32": true,
+              "bits48": true,
+              "bits64": true,
+              "bits128": false
+            },
+            "supported_data_access_sizes": {
+              "bits8": true,
+              "bits16": true,
+              "bits32": true,
+              "bits48": true,
+              "bits64": true
+            },
+            "allowed_modes": {
+              "m": true,
+              "s": true,
+              "u": true,
+              "vs": true,
+              "vu": true
+            },
+            "allowed_accesses": "Allow_All",
+            "allow_chain": true,
+            "textra_cfg": {
+              "Some": {
+                "mhselect": {
+                  "mcontext_match": false,
+                  "vmid_match": true
+                },
+                "sselect": {
+                  "scontext_match": false,
+                  "asid_match": true
+                }
+              }
+            },
+            "tselects": [0, 1, 2, 3]
+          }
         }
+      ],
+      "mcontrol6": {
+        "max_chain_length": 4
       },
       "textra": {
-        // Which context matches are supported. Writes of unsupported
-        // `mhselect` and `sselect` values are legalized to 0 (ignore).
-        "mhselect": {
-          // Values 1, 4 and 5, match on `mcontext`. Requires the
-          // `mcontext` CSR. Values 1 and 5 also require H.
-          "mcontext_match": false,
-          // Values 2 and 6, match on the VMID in `hgatp`. Requires H.
-          "vmid_match": true
-        },
-        "sselect": {
-          // Value 1, match on `scontext`. Requires S and the `scontext`
-          // CSR.
-          "scontext_match": false,
-          // Value 2, match on the ASID in `satp` or `vsatp`. Requires S.
-          "asid_match": true
-        },
-        // The number of implemented `mhvalue` and `svalue` bits. Bits
-        // above these are read only zero. At most 6 and 16 on RV32,
-        // 13 and 32 on RV64.
+        "supported": true,
         "mhvalue_len": 13,
         "svalue_len": 32
-      },
-      // CSRs
-      "mcontext": { "supported": false },
-      // The number of supported triggers.  This has to be
-      // non-negative, and greater than 0 if Sdtrig is supported.
-      // The model does not support more than 16 triggers.
-      "num_triggers": 0,
-      "scontext": { "supported": false, "width": 32 }
+      }
     },
     "Smdbltrp": { "supported": false },
     "Ssdbltrp": { "supported": false },
