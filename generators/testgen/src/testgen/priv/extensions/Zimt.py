@@ -137,6 +137,7 @@ TAGGED_POINTER = 0x5A00_0000_8000_1230
 # Written to rd before each instruction that writes rd, so that the signature shows the write
 RD_CANARY = 0xA5A5_A5A5_A5A5_A5A5
 
+PMM_LSB = 32  # PMM: bits 33:32 of mseccfg, menvcfg, senvcfg and henvcfg
 MT_MODE_LSB = 34  # MT_MODE: bits 35:34 of mseccfg, menvcfg, senvcfg and henvcfg
 VUMT_MODE_LSB = 50  # hstatus.VUMT_MODE: bits 51:50
 # MTAG_I of mstatus, which with MPRV = 1 makes loads and stores unchecked, and of hstatus, which makes HLV and HSV
@@ -1140,11 +1141,38 @@ def _mt_mode_tests(test_data: TestData, cg: str, mode: str, mt_mode: int, tag: i
     return lines
 
 
+PMM_EXT = {"mseccfg": "SMMPM", "menvcfg": "SMNPM", "senvcfg": "SSNPM", "henvcfg": "SSNPM"}
+
+
+def _set_pmm(reg: int, ext: str) -> list[str]:
+    """x{reg} = the PMM field, in place, of the smallest pointer masking length of ext that masks the pointer tags:
+    PMLEN 7 if ext supports it, otherwise 16."""
+    return [
+        f"#ifdef UDB_SUPPORTED_PMLEN_{ext}_7",
+        f"LI(x{reg}, {0b10 << PMM_LSB:#x})    # PMLEN = 7",
+        "#else",
+        f"LI(x{reg}, {0b11 << PMM_LSB:#x})    # PMLEN = 16",
+        "#endif",
+    ]
+
+
+def _enable_pmm(csr: str, tmp: int) -> list[str]:
+    """Enable pointer masking in csr when its pointer masking extension is supported."""
+    ext = PMM_EXT[csr]
+    return gated([*_set_pmm(tmp, ext), f"csrs {csr}, x{tmp}"], f"defined({ext}_SUPPORTED)")
+
+
+def _disable_pmm(csr: str, tmp: int) -> list[str]:
+    """Disable pointer masking in csr when its pointer masking extension is supported."""
+    ext = PMM_EXT[csr]
+    return gated([f"LI(x{tmp}, {0b11 << PMM_LSB:#x})", f"csrc {csr}, x{tmp}"], f"defined({ext}_SUPPORTED)")
+
+
 def _m_mt_tests(test_data: TestData, cg: str) -> list[str]:
     """M-mode tests with mseccfg.MT_MODE enabling 4-bit tags, and then 7-bit tags if the config supports them."""
     _check_sig_reg(test_data)
     val, tmp = test_data.int_regs.get_registers(2)
-    lines = []
+    lines = _enable_pmm("mseccfg", tmp)
     for mt_mode in (MT_TAG4, MT_TAG7):
         mode_lines = [
             comment_banner(f"M-mode with {TAG_BITS[mt_mode]}-bit tags", f"mseccfg.MT_MODE = {mt_mode:02b}"),
@@ -1167,8 +1195,9 @@ def _m_mt_tests(test_data: TestData, cg: str) -> list[str]:
         lines += _tag7(mode_lines) if mt_mode == MT_TAG7 else mode_lines
         val, tmp = test_data.int_regs.get_registers(2)
     lines += [
-        comment_banner("Restore", "mseccfg.MT_MODE = 00 and mmtagexclude = 0"),
+        comment_banner("Restore", "mseccfg.MT_MODE = 00, mseccfg.PMM = 00 and mmtagexclude = 0"),
         *_write_field("mseccfg", MT_MODE_LSB, MT_DISABLED, val, tmp),
+        *_disable_pmm("mseccfg", tmp),
         *_write_mask("m", 0, 0, val),
     ]
     test_data.int_regs.return_registers([val, tmp])
@@ -1181,16 +1210,26 @@ ENV_TAG = {"m": 1, "menv": 2, "senv": 3, "henv": 4}
 
 
 def _configure(fields: list[tuple[str, int]], masks: list[str], val: int, tmp: int) -> list[str]:
-    """Set MT_MODE fields (csr, value), and let each listed environment's exclusion mask permit only its ENV_TAG."""
-    lines = [line for csr, value in fields for line in _write_field(csr, MT_MODE_LSB, value, val, tmp)]
+    """Set MT_MODE fields (csr, value) with PMM enabled alongside nonzero MT_MODE, and let each listed environment's
+    exclusion mask permit only its ENV_TAG."""
+    lines = []
+    for csr, value in fields:
+        if value != MT_DISABLED:
+            lines += [*_enable_pmm(csr, tmp), *_write_field(csr, MT_MODE_LSB, value, val, tmp)]
+        else:
+            lines += [*_write_field(csr, MT_MODE_LSB, value, val, tmp), *_disable_pmm(csr, tmp)]
     for env in masks:
         lines += _write_mask(env, *_only(ENV_TAG[env]), val)
     return lines
 
 
 def _restore(fields: list[str], masks: list[str], val: int, tmp: int) -> list[str]:
-    """Clear MT_MODE fields and exclusion masks."""
-    lines = [line for csr in fields for line in _write_field(csr, MT_MODE_LSB, MT_DISABLED, val, tmp)]
+    """Clear MT_MODE and PMM fields and exclusion masks."""
+    lines = [
+        line
+        for csr in fields
+        for line in (*_write_field(csr, MT_MODE_LSB, MT_DISABLED, val, tmp), *_disable_pmm(csr, tmp))
+    ]
     for env in masks:
         lines += _write_mask(env, 0, 0, val)
     return lines
@@ -1229,7 +1268,6 @@ TAG_PATTERN = 0xF7F6F5F4F3F2F1F0
 # First chunks of the M-mode sweep, from SETTAG_CHUNK0: with 4-bit tags 16 put the first tag in each half of a byte at
 # each offset in a doubleword, with 7-bit tags 8 put it at each offset
 SETTAG_FIRST_CHUNKS = {MT_TAG4: 16, MT_TAG7: 8}
-PMM_LSB = 32  # PMM: bits 33:32 of mseccfg, menvcfg, senvcfg and henvcfg
 # Virtual address of the tag table pages in the S-mode settag tests with Sv39: a 4 KiB page that maps the first page
 # of the tag table, and one after it that maps a page each case chooses. It is outside the gigapage of the test image,
 # which the boot page tables map.
@@ -1321,18 +1359,6 @@ def _record_tags(
         line
         for offset in window
         for line in (f"ld x{val}, {offset - base_offset}(x{base})", write_sigupd(val, test_data, label=label))
-    ]
-
-
-def _set_pmm(reg: int, ext: str) -> list[str]:
-    """x{reg} = the PMM field, in place, of the smallest pointer masking length of ext that masks the pointer tags:
-    PMLEN 7 if ext supports it, otherwise 16."""
-    return [
-        f"#ifdef UDB_SUPPORTED_PMLEN_{ext}_7",
-        f"LI(x{reg}, {0b10 << PMM_LSB:#x})    # PMLEN = 7",
-        "#else",
-        f"LI(x{reg}, {0b11 << PMM_LSB:#x})    # PMLEN = 16",
-        "#endif",
     ]
 
 
@@ -1454,6 +1480,7 @@ def _sm_mprv_tests(test_data: TestData, cg: str, mt_mode: int) -> list[str]:
     """settag in M-mode with mstatus.MPRV = 1 and MPP = S: the tag table and MT_MODE of M-mode, the pointer masking
     and address translation of S-mode."""
     name = MT_NAMES[mt_mode]
+    shift = 5 if mt_mode == MT_TAG4 else 4
     first, count = SETTAG_CHUNK0 + 5, 9
     window = _settag_window(first, first + count, mt_mode)
     base, decoy, ptr, mt, tmp = test_data.int_regs.get_registers(5)
@@ -1463,8 +1490,9 @@ def _sm_mprv_tests(test_data: TestData, cg: str, mt_mode: int) -> list[str]:
             f"In M-mode with {TAG_BITS[mt_mode]}-bit tags and mstatus.MPRV = 1, MPP = S, settag of 10 chunks from chunk\n"
             f"{first:#x}. It uses the tag table and MT_MODE of M-mode, mvitt = the first tag table page and\n"
             "mseccfg.MT_MODE, and the pointer masking and address translation of S-mode: menvcfg.PMM masks the pointer\n"
-            "tag while mseccfg.PMM = 00, and satp is Bare. svitts = the second page and menvcfg.MT_MODE = 00, which\n"
-            "settag must not use. Record both pages around the tags",
+            "while mseccfg.PMM stays enabled (with different PMLENs and bit 55 set in rs1 when supported), and satp is\n"
+            "Bare. svitts = the second page and menvcfg.MT_MODE = 00, which settag must not use. Record both pages\n"
+            "around the tags",
         ),
         f"LA(x{base}, {TAG_TABLE})",
         f"LI(x{tmp}, 0x1000)",
@@ -1473,10 +1501,24 @@ def _sm_mprv_tests(test_data: TestData, cg: str, mt_mode: int) -> list[str]:
         f"LI(x{tmp}, {TAG_PATTERN:#x})",
         *_fill_tags(base, tmp, window),
         *_fill_tags(decoy, tmp, window),
-        *_write_field("mseccfg", PMM_LSB, 0, ptr, tmp),
+        "#if defined(UDB_SUPPORTED_PMLEN_SMMPM_7) && defined(UDB_SUPPORTED_PMLEN_SMNPM_16)",
+        f"LI(x{tmp}, {0b11 << PMM_LSB:#x})    # menvcfg.PMM = PMLEN 16 (mseccfg.PMM is PMLEN 7)",
+        f"csrs menvcfg, x{tmp}",
+        f"LI(x{ptr}, {_settag_pointer(first, mt_mode) | (1 << 55):#x})",
+        "#elif defined(UDB_SUPPORTED_PMLEN_SMMPM_16) && defined(UDB_SUPPORTED_PMLEN_SMNPM_7)",
+        f"LI(x{tmp}, {0b11 << PMM_LSB:#x})    # mseccfg.PMM = PMLEN 16",
+        f"csrs mseccfg, x{tmp}",
+        f"LI(x{tmp}, {0b10 << PMM_LSB:#x})    # menvcfg.PMM = PMLEN 7",
+        f"csrs menvcfg, x{tmp}",
+        f"LI(x{tmp}, {1 << (55 - shift):#x})",
+        f"sub x{tmp}, x{base}, x{tmp}",
+        f"csrw CSR_MVITT, x{tmp}",
+        f"LI(x{ptr}, {_settag_pointer(first, mt_mode) | (1 << 55):#x})",
+        "#else",
         *_set_pmm(tmp, "SMNPM"),
         f"csrs menvcfg, x{tmp}",
         f"LI(x{ptr}, {_settag_pointer(first, mt_mode):#x})",
+        "#endif",
         f"LI(x{mt}, {mt_mode << MT_MODE_LSB:#x})",
         f"LI(x{tmp}, MSTATUS_MPP)",
         f"csrc mstatus, x{tmp}",
@@ -1489,8 +1531,13 @@ def _sm_mprv_tests(test_data: TestData, cg: str, mt_mode: int) -> list[str]:
         f"csrc mstatus, x{tmp}",
         f"LI(x{tmp}, {0b11 << PMM_LSB:#x})",
         f"csrc menvcfg, x{tmp}",
+        "#if defined(UDB_SUPPORTED_PMLEN_SMMPM_7) && defined(UDB_SUPPORTED_PMLEN_SMNPM_16)",
+        "#elif defined(UDB_SUPPORTED_PMLEN_SMMPM_16) && defined(UDB_SUPPORTED_PMLEN_SMNPM_7)",
+        f"csrw CSR_MVITT, x{base}",
+        f"csrc mseccfg, x{tmp}",
         *_set_pmm(tmp, "SMMPM"),
         f"csrs mseccfg, x{tmp}",
+        "#endif",
         "csrw CSR_SVITTS, x0",
         *_record_tags(test_data, base, tmp, window),
         *_record_tags(test_data, decoy, tmp, window),
@@ -3210,14 +3257,35 @@ def _m_checked_mprv_tests(test_data: TestData, cg: str, mt_mode: int) -> list[st
         *with_mprv("s_disabled_store", "cp_checked_mprv", f"sd x{val}, 0(x{ptr})"),
         *_record_via_sp(test_data, ptr, 0, val, save),
         *_check_pointer(ptr, tmp, mt_mode, 3, GOOD_TAG[mt_mode]),
-        # mseccfg.PMM = 00: checktag still masks the pointer, as the address translation (S-mode's) is the effective one
-        *_write_field("mseccfg", PMM_LSB, 0, val, tmp),
-        *with_mprv("checktag", "cp_checktag_mprv", f"checktag x{ptr}, 1"),
-        *_set_pmm(tmp, "SMMPM"),
+        # Keep mseccfg.PMM enabled while mseccfg.MT_MODE is set; use different PMLENs for M and S when supported,
+        # with bit 55 set in ptr so that only S-mode's menvcfg.PMM reaches the tag table
+        "#if defined(UDB_SUPPORTED_PMLEN_SMMPM_7) && defined(UDB_SUPPORTED_PMLEN_SMNPM_16)",
+        f"LI(x{tmp}, {0b11 << PMM_LSB:#x})    # menvcfg.PMM = PMLEN 16 (mseccfg.PMM is PMLEN 7)",
+        f"csrs menvcfg, x{tmp}",
+        f"LI(x{tmp}, {1 << 55:#x})",
+        f"or x{ptr}, x{ptr}, x{tmp}",
+        "#elif defined(UDB_SUPPORTED_PMLEN_SMMPM_16) && defined(UDB_SUPPORTED_PMLEN_SMNPM_7)",
+        f"LI(x{tmp}, {0b11 << PMM_LSB:#x})    # mseccfg.PMM = PMLEN 16 (menvcfg.PMM is PMLEN 7)",
         f"csrs mseccfg, x{tmp}",
+        f"csrr x{save}, CSR_MVITT",
+        f"LI(x{tmp}, {1 << (55 - (5 if mt_mode == MT_TAG4 else 4)):#x})",
+        f"sub x{tmp}, x{save}, x{tmp}",
+        f"csrw CSR_MVITT, x{tmp}",
+        f"LI(x{tmp}, {1 << 55:#x})",
+        f"or x{ptr}, x{ptr}, x{tmp}",
+        "#endif",
+        *with_mprv("checktag", "cp_checktag_mprv", f"checktag x{ptr}, 1"),
         f"LI(x{tmp}, {mt})",
         f"csrc mseccfg, x{tmp}",
         f"LI(x{tmp}, {0b11 << PMM_LSB:#x})",
+        "#if defined(UDB_SUPPORTED_PMLEN_SMMPM_7) && defined(UDB_SUPPORTED_PMLEN_SMNPM_16)",
+        "#elif defined(UDB_SUPPORTED_PMLEN_SMMPM_16) && defined(UDB_SUPPORTED_PMLEN_SMNPM_7)",
+        f"csrw CSR_MVITT, x{save}",
+        f"csrc mseccfg, x{tmp}",
+        *_set_pmm(tmp, "SMMPM"),
+        f"csrs mseccfg, x{tmp}",
+        f"LI(x{tmp}, {0b11 << PMM_LSB:#x})",
+        "#endif",
         f"csrc menvcfg, x{tmp}",
         "csrw CSR_SVITTS, x0",
     ]
@@ -6851,9 +6919,8 @@ def _h_hlsv_tests(test_data: TestData, cg: str, mt_mode: int) -> list[str]:
         *access(f"HS_{name}_vu_match", "cp_hlsv_checked", GOOD_TAG[mt_mode]),
         *access(f"HS_{name}_vu_mismatch", "cp_hlsv_checked", BAD_TAG[mt_mode]),
         *write("csrc", "senvcfg", f"{0b11 << MT_MODE_LSB:#x}"),
-        *write("csrs", "hstatus", f"{mt_mode << VUMT_MODE_LSB:#x}"),
-        *access(f"HS_{name}_vu_vumt", "cp_hlsv_vu_field_hs", BAD_TAG[mt_mode], store=False),
         *enable("hstatus"),
+        *access(f"HS_{name}_vu_vumt", "cp_hlsv_vu_field_hs", BAD_TAG[mt_mode], store=False),
         *write("csrs", "hstatus", "HSTATUS_HU"),
         "RVTEST_TSBI_GOTO_UMODE",
         *access(f"HU_{name}_vumt", "cp_hlsv_vu_field_hu", BAD_TAG[mt_mode], store=False),

@@ -281,7 +281,7 @@ coverpoints:
   - name: cp_settag_mprv
     goal: With MPRV, settag uses the tag table and MT_MODE of the current privilege, and the pointer masking and translation of the effective one
     description: |-
-      In M-mode with mstatus.MPRV = 1 and MPP = S (Zimt_Sm_settag; needs S-mode, Smnpm and Svatag): mvitt = the first tag table page and mseccfg.MT_MODE set; menvcfg.PMM set and mseccfg.PMM = 00, satp = Bare; svitts = the second page and menvcfg.MT_MODE = 00. settag of 10 chunks, then record both pages around the tags.
+      In M-mode with mstatus.MPRV = 1 and MPP = S (Zimt_Sm_settag; needs S-mode, Smnpm and Svatag): mvitt = the first tag table page and mseccfg.MT_MODE set; menvcfg.PMM and mseccfg.PMM both set (with different PMLENs and bit 55 set in rs1 when supported), satp = Bare; svitts = the second page and menvcfg.MT_MODE = 00. settag of 10 chunks, then record both pages around the tags.
       Each with 4-bit and 7-bit tags.
     expectation: The tags go to the first page, with the pointer tag masked; the second page keeps the pattern. No exception.
     bins: 2 widths; 1 width without 7-bit tags
@@ -324,9 +324,9 @@ coverpoints:
       cp_checktag_mprv
       cp_checktag_mprv_m_pmm
     goal: With MPRV, checktag uses the MT_MODE and tag table of the current privilege, and the address translation (with its pointer masking) of the effective one
-    description: In M-mode with mstatus.MPRV = 1 and MPP = S (Zimt_Sm_checktag), menvcfg.MT_MODE set and mseccfg.MT_MODE = 00, checktag through a pointer with a mismatching tag; then with mseccfg.MT_MODE set and menvcfg.MT_MODE = 00, and mseccfg.PMM = 00 while menvcfg.PMM is set, checktag of chunks with the matching tags in the mvitt tag table. Each with 4-bit and 7-bit tags.
+    description: In M-mode with mstatus.MPRV = 1 and MPP = S (Zimt_Sm_checktag), menvcfg.MT_MODE set and mseccfg.MT_MODE = 00, checktag through a pointer with a mismatching tag; then with mseccfg.MT_MODE set and menvcfg.MT_MODE = 00, and both mseccfg.PMM and menvcfg.PMM set (with different PMLENs and bit 55 set in rs1 when supported), checktag of chunks with the matching tags in the mvitt tag table. Each with 4-bit and 7-bit tags.
     expectation: No exception for both. checktag does nothing with M-mode's memory tagging disabled, whatever S-mode's, and masks the pointer with S-mode's pointer masking.
-    bins: 2 widths x (S-mode's memory tagging only, M-mode's only); 2 widths with mseccfg.PMM = 00 (cp_checktag_mprv_m_pmm); 1 width without 7-bit tags
+    bins: 2 widths x (S-mode's memory tagging only, M-mode's only); 2 widths with distinct enabled PMLENs in mseccfg.PMM and menvcfg.PMM (cp_checktag_mprv_m_pmm); 1 width without 7-bit tags
   - name: |-
       cp_checktag_two_stage
       cp_checktag_g_stage

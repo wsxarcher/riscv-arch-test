@@ -37,6 +37,19 @@
     `define ZIMT_NO_BARE_VITT_RANGE
 `endif
 
+// Both mseccfg.PMM and menvcfg.PMM can be enabled at once with different PMLENs (7 vs 16), so cp_checktag_mprv_m_pmm
+// can distinguish S-mode's pointer masking from M-mode's without turning mseccfg.PMM off while mseccfg.MT_MODE is set
+`ifdef UDB_SUPPORTED_PMLEN_SMMPM_7
+`ifdef UDB_SUPPORTED_PMLEN_SMNPM_16
+    `define ZIMT_MPRV_DIFF_PMM
+`endif
+`endif
+`ifdef UDB_SUPPORTED_PMLEN_SMMPM_16
+`ifdef UDB_SUPPORTED_PMLEN_SMNPM_7
+    `define ZIMT_MPRV_DIFF_PMM
+`endif
+`endif
+
 // SDTRIG_MCONTROL6_ANY: one of the triggers 0-15 supports mcontrol6, as the trigger tests (Zimt_Sm_trigger) use the
 // first of them, like the Sdtrig tests
 `include "general/RISCV_coverage_sdtrig_derived.svh"
@@ -998,7 +1011,9 @@ covergroup Zimt_Sm_cg with function sample(ins_t ins);
     cp_checked_mprv_m_mt:          cross priv_mode_m, checked_mprv_s, mprv_m_mt, checked_load_store;
     cp_checked_mprv_mtag_i:        cross priv_mode_m, mprv_mtag_i_s, mprv_s_mt, checked_load_store;
     cp_checktag_mprv:              cross priv_mode_m, checktag_mprv_s, mprv_mt;
-    cp_checktag_mprv_m_pmm:        cross priv_mode_m, checktag_mprv_s, mprv_m_mt, m_pmm_off;
+`ifdef ZIMT_MPRV_DIFF_PMM
+    cp_checktag_mprv_m_pmm:        cross priv_mode_m, checktag_mprv_s, mprv_m_mt, mprv_s_pmm_diff;
+`endif
 `endif
 `endif
 `endif

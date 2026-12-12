@@ -498,10 +498,15 @@
         bins mprv_vs = {4'b1101};
         bins mprv_vu = {4'b1100};
     }
-    // mseccfg.PMM = 00: M-mode does not mask pointers
-    m_pmm_off: coverpoint (2'(get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, CSR_MSECCFG) >> 32) == 2'b00) {
+    // mseccfg.PMM and menvcfg.PMM both enabled with different PMLENs (7 vs 16)
+    mprv_s_pmm_diff: coverpoint (
+        (2'(get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, CSR_MSECCFG) >> 32) != 2'b00) &&
+        (2'(get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, CSR_MENVCFG) >> 32) != 2'b00) &&
+        (2'(get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, CSR_MSECCFG) >> 32) !=
+         2'(get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, CSR_MENVCFG) >> 32))
+    ) {
         type_option.weight = 0;
-        bins off = {1'b1};
+        bins diff = {1'b1};
     }
     // With it, memory tagging in S-mode only (menvcfg, while mseccfg disables it) or in M-mode only, by tag width
     mprv_s_mt: coverpoint zimt_mprv_mt(ins) {
