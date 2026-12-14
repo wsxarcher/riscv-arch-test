@@ -981,6 +981,447 @@ def _stateen_mt_access_tests(test_data: TestData, cg: str) -> list[str]:
     return lines
 
 
+def _stateen_mt_instr_tests(test_data: TestData, cg: str) -> list[str]:
+    """Non-CSR instructions that implicitly read Zimt/Svatag CSRs under mstateen0.MT and hstateen0.MT (issue #141).
+
+    When xMT_MODE = 00, no protected CSR is read, so gentag, addtag, checktag, settag and loads/stores never trap.
+    When xMT_MODE != 00:
+    - addtag never reads exclusion-mask or VITT CSRs, so it never traps.
+    - gentag reads mmtagexclude (M) and menvmtagexclude (S/HS, M-level: never gated); senvmtagexclude (U/HU) and
+      henvmtagexclude (VS, HS-level: gated by mstateen0.MT, not hstateen0.MT); and senvmtagexclude (VU: gated by
+      mstateen0.MT and hstateen0.MT).
+    - checktag, settag and checked loads/stores (including HS/HU HLV/HSV) read svitts, svittu, vsvitts or vsvittu:
+      ungated in M-mode (including MPRV = 1); gated by mstateen0.MT below M-mode (illegal instruction, cause 2), and
+      by hstateen0.MT at V = 1 (VS/VU: virtual instruction, cause 22). Unchecked accesses (sp-based, hstatus.MTAG_I,
+      HLVX, or non-tagged pages under paging) never trap.
+    - Under Sv39 with mstateen0.MT = 0, a load to a tagged-data page raises illegal instruction (not a tag-load page
+      fault), and a load to an untagged page inside svitts's VITT range does not raise an access fault (no VITT leak),
+      whereas with mstateen0.MT = 1 it raises a load access fault.
+
+    mstatus.MTAG_I = 1 is held around the lower-mode Bare cases so that M-mode's trap handler (which reads the trapping
+    instruction with MPRV = 1) is unchecked; mstatus.MTAG_I affects only M-mode MPRV = 1 accesses.
+    """
+    mt, reg, ptr, tmp, val, save = test_data.int_regs.get_registers(6)
+    mt_mode = MT_TAG4
+    good_tag, bad_tag = GOOD_TAG[mt_mode], BAD_TAG[mt_mode]
+    mtag_i = 1 << MSTATUS_MTAG_I_BIT
+    mt_bits = mt_mode << MT_MODE_LSB
+    mt_clear = 0b11 << MT_MODE_LSB
+    pmm_clear = 0b11 << PMM_LSB
+
+    def set_stateen(m: int, h: int) -> list[str]:
+        lines = [
+            f"csrs mstateen0, x{mt}",
+            *gated([f"{'csrs' if h else 'csrc'} hstateen0, x{mt}"], "defined(H_SUPPORTED)"),
+        ]
+        if not m:
+            lines.append(f"csrc mstateen0, x{mt}")
+        return lines
+
+    settag_chunk = REGULAR_CHUNK + 2
+
+    def tag_byte_addr(chunk: int) -> list[str]:
+        return [*_check_tags(mt_mode, tmp, val), f"addi x{tmp}, x{tmp}, {chunk // 2}"]
+
+    lines = [
+        comment_banner(
+            "cp_stateen_mt_disabled_instr",
+            "With mstateen0.MT = 0 (and hstateen0.MT = 0) and xMT_MODE = 00 in S, U, VS and VU modes:\n"
+            "gentag (0), addtag (copies rs1), checktag, settag, ld and sd read no protected CSR and do not trap",
+        ),
+        # Explicitly clear MT_MODE/PMM and hstatus MT fields (BOOT_TO_MMODE does not initialize senvcfg/henvcfg)
+        f"LI(x{tmp}, {mt_clear | pmm_clear:#x})",
+        f"csrc menvcfg, x{tmp}",
+        f"csrc senvcfg, x{tmp}",
+        *gated(
+            [
+                f"csrc CSR_HENVCFG, x{tmp}",
+                f"LI(x{tmp}, {(1 << HSTATUS_MTAG_I_BIT) | (0b11 << VUMT_MODE_LSB) | (0b11 << 48):#x})",
+                f"csrc CSR_HSTATUS, x{tmp}",
+            ],
+            "defined(H_SUPPORTED)",
+        ),
+        f"LI(x{mt}, MSTATEEN0_MT)",
+        *set_stateen(0, 0),
+        f"LA(x{ptr}, {CHECK_DATA} + {16 * REGULAR_CHUNK})",
+    ]
+    for mode_idx, mode in enumerate(("S", "U", "VS", "VU")):
+        store_val = 0x1010_2020_3030_4040 + mode_idx
+        body = [
+            f"RVTEST_TSBI_GOTO_{mode}MODE",
+            f"LI(x{reg}, {RD_CANARY:#x})",
+            test_data.add_testcase(f"{mode}_mt0_gentag", "cp_stateen_mt_disabled_instr", cg),
+            f"gentag x{reg}",
+            write_sigupd(reg, test_data),
+            f"LI(x{reg}, {RD_CANARY:#x})",
+            test_data.add_testcase(f"{mode}_mt0_addtag", "cp_stateen_mt_disabled_instr", cg),
+            f"addtag x{reg}, x{ptr}, 3",
+            write_sigupd(reg, test_data),
+            test_data.add_testcase(f"{mode}_mt0_checktag", "cp_stateen_mt_disabled_instr", cg),
+            f"checktag x{ptr}, 0",
+            test_data.add_testcase(f"{mode}_mt0_settag", "cp_stateen_mt_disabled_instr", cg),
+            f"settag x{ptr}, 0",
+            f"LI(x{reg}, {RD_CANARY:#x})",
+            test_data.add_testcase(f"{mode}_mt0_ld", "cp_stateen_mt_disabled_instr", cg),
+            f"ld x{reg}, 0(x{ptr})",
+            write_sigupd(reg, test_data),
+            f"LI(x{val}, {store_val:#x})",
+            test_data.add_testcase(f"{mode}_mt0_sd", "cp_stateen_mt_disabled_instr", cg),
+            f"sd x{val}, 8(x{ptr})",
+            "RVTEST_TSBI_GOTO_MMODE",
+            *_record_via_sp(test_data, ptr, 8, reg, save),
+        ]
+        lines += gated(body, STATEEN_MT_MODE_GUARDS.get(mode))
+
+    # Set distinct single-tag exclusion masks for M, S, U/VU and VS, and set up TAG_TABLE for SVATAG_SUPPORTED
+    lines += [
+        comment_banner(
+            "cp_stateen_mt_gentag, cp_stateen_mt_addtag, cp_stateen_mt_tagop",
+            "With xMT_MODE = 10 (4-bit tags) across {mstateen0.MT, hstateen0.MT} states:\n"
+            "- addtag never traps in any mode.\n"
+            "- gentag never traps in M or S mode; in U mode illegal on m0; in VS mode illegal on m0, allowed on\n"
+            "  m1_h0; in VU mode illegal on m0, virtual on m1_h0.\n"
+            "- With Svatag + PMM: checktag, settag, checked ld/sd trap (illegal on m0; virtual on m1_h0 in VS/VU)\n"
+            "  before reading tags or raising software check; sp-based ld/sd never trap",
+        ),
+        *set_stateen(1, 1),
+        *_write_mask("m", *_only(ENV_TAG["m"]), reg),
+        *_write_mask("menv", *_only(ENV_TAG["menv"]), reg),
+        *_write_mask("senv", *_only(ENV_TAG["senv"]), reg),
+        *gated(_write_mask("henv", *_only(ENV_TAG["henv"]), reg), "defined(H_SUPPORTED)"),
+        *gated(
+            [
+                *_check_vitt("CSR_SVITTS", mt_mode, (save, tmp, val)),
+                *_check_fill(mt_mode, save, tmp),
+                f"csrr x{tmp}, CSR_SVITTS",
+                f"csrw CSR_SVITTU, x{tmp}",
+                *gated([f"csrw CSR_VSVITTS, x{tmp}", f"csrw CSR_VSVITTU, x{tmp}"], "defined(H_SUPPORTED)"),
+            ],
+            "defined(SVATAG_SUPPORTED)",
+        ),
+        f"LI(x{tmp}, {mtag_i:#x})",
+        f"csrs mstatus, x{tmp}    # keep M-mode trap handler MPRV=1 fetch reads unchecked",
+    ]
+
+    # Mode configuration: (mode, envcfg_csr, pmm_ext, env_key, mode_guard)
+    instr_modes = (
+        ("S", "menvcfg", "SMNPM", "menv", None),
+        ("U", "senvcfg", "SSNPM", "senv", None),
+        ("VS", "henvcfg", "SSNPM", "henv", "defined(H_SUPPORTED)"),
+        ("VU", "senvcfg", "SSNPM", "senv", "defined(H_SUPPORTED)"),
+    )
+    instr_states = (
+        ("m0_h1", 0, 1, ("S", "U", "VS", "VU")),
+        ("m0_h0", 0, 0, ("VS", "VU")),
+        ("m1_h0", 1, 0, ("S", "U", "VS", "VU")),
+        ("m1_h1", 1, 1, ("S", "U", "VS", "VU")),
+    )
+    for state, m, h, modes in instr_states:
+        for mode, envcfg, pmm_ext, env_key, mode_guard in instr_modes:
+            if mode not in modes:
+                continue
+            # gentag & addtag: need no Svatag or PMM (use Bare VITT gate since mode runs with MT enabled)
+            gentag_blocked = (not m and mode in ("U", "VS", "VU")) or (m and not h and mode == "VU")
+            vitt_blocked = (not m) or (not h and mode in ("VS", "VU"))
+            # Use BAD_TAG when blocked to prove stateen traps (illegal/virtual) before software check (18);
+            # use GOOD_TAG when allowed so checked accesses and checktag pass cleanly
+            access_tag = bad_tag if vitt_blocked else good_tag
+            tagop_gate = f"defined(SVATAG_SUPPORTED) && defined({pmm_ext}_SUPPORTED)"
+            mode_lines = [
+                f"\n# {mode}-mode ({state})",
+                *set_stateen(m, h),
+                f"LI(x{tmp}, {mt_bits:#x})",
+                *gated([*_set_pmm(val, pmm_ext), f"or x{tmp}, x{tmp}, x{val}"], f"defined({pmm_ext}_SUPPORTED)"),
+                f"csrs {envcfg}, x{tmp}",
+                f"LI(x{ptr}, {TAGGED_POINTER:#x})",
+                f"RVTEST_TSBI_GOTO_{mode}MODE",
+                f"LI(x{reg}, {RD_CANARY:#x})",
+                test_data.add_testcase(f"{mode}_{state}_gentag", "cp_stateen_mt_gentag", cg),
+                f"gentag x{reg}    # {'trap' if gentag_blocked else f'tag {ENV_TAG[env_key]}'}",
+                write_sigupd(reg, test_data),
+                f"LI(x{reg}, {RD_CANARY:#x})",
+                test_data.add_testcase(f"{mode}_{state}_addtag", "cp_stateen_mt_addtag", cg),
+                f"addtag x{reg}, x{ptr}, 3    # never gated by stateen",
+                write_sigupd(reg, test_data),
+                *gated(
+                    [
+                        *_check_pointer(ptr, tmp, mt_mode, REGULAR_CHUNK, access_tag),
+                        test_data.add_testcase(f"{mode}_{state}_checktag", "cp_stateen_mt_tagop", cg),
+                        f"checktag x{ptr}, 0",
+                        *_check_pointer(val, tmp, mt_mode, settag_chunk, bad_tag),
+                        test_data.add_testcase(f"{mode}_{state}_settag", "cp_stateen_mt_tagop", cg),
+                        f"settag x{val}, 0",
+                        # sp-based load and store (tagged sp): unchecked, never gated by stateen
+                        f"LI(x{tmp}, {0x55AA_1234_5678_9ABC:#x})",
+                        f"mv x{save}, sp",
+                        f"mv sp, x{val}",
+                        test_data.add_testcase(f"{mode}_{state}_ld_sp", "cp_stateen_mt_tagop", cg),
+                        f"ld x{reg}, 0(sp)",
+                        test_data.add_testcase(f"{mode}_{state}_sd_sp", "cp_stateen_mt_tagop", cg),
+                        f"sd x{tmp}, 8(sp)",
+                        f"mv sp, x{save}",
+                        write_sigupd(reg, test_data),
+                        *_record_via_sp(test_data, val, 8, reg, save),
+                        *_fill_via_sp(val, reg, save, ((8, 0),)),
+                        # Checked load and store (non-sp base): gated by stateen
+                        f"LI(x{reg}, {RD_CANARY:#x})",
+                        test_data.add_testcase(f"{mode}_{state}_ld", "cp_stateen_mt_tagop", cg),
+                        f"ld x{reg}, 0(x{ptr})",
+                        write_sigupd(reg, test_data),
+                        f"LI(x{val}, 0x1122334455667788)",
+                        test_data.add_testcase(f"{mode}_{state}_sd", "cp_stateen_mt_tagop", cg),
+                        f"sd x{val}, 8(x{ptr})",
+                    ],
+                    tagop_gate,
+                ),
+                "RVTEST_TSBI_GOTO_MMODE",
+                f"LI(x{tmp}, {mt_clear | pmm_clear:#x})",
+                f"csrc {envcfg}, x{tmp}",
+                # Verify whether settag modified the tag byte and restore GOOD_TAG
+                *gated(
+                    [
+                        *tag_byte_addr(settag_chunk),
+                        f"lbu x{reg}, 0(x{tmp})",
+                        write_sigupd(reg, test_data),
+                        f"LI(x{reg}, {good_tag * 0x11:#x})",
+                        f"sb x{reg}, 0(x{tmp})",
+                        *_record_via_sp(test_data, ptr, 8, reg, save),
+                        f"LI(x{reg}, 0)",
+                        *_fill_via_sp(ptr, reg, save, ((8, 0),)),
+                    ],
+                    tagop_gate,
+                ),
+            ]
+            guard = f"({NO_BARE_VITT_RANGE})" if mode_guard is None else f"({NO_BARE_VITT_RANGE}) && ({mode_guard})"
+            lines += gated(mode_lines, guard)
+
+    # Checked HLV/HSV in HS-mode (V = 0) and HU-mode (V = 0): gated by mstateen0.MT = 0 (illegal), NOT by hstateen0.MT = 0.
+    # Unchecked HLV (hstatus.MTAG_I = 1) and HLVX never trap even when mstateen0.MT = 0.
+    hlsv_spvp = 1 << 8
+    hlsv_hu = 1 << 9
+    hlsv_mtag_i = 1 << HSTATUS_MTAG_I_BIT
+    hlsv_lines = [
+        comment_banner(
+            "cp_stateen_mt_hlsv",
+            "Checked HLV/HSV in HS-mode and HU-mode (V = 0): illegal instruction when mstateen0.MT = 0,\n"
+            "allowed when mstateen0.MT = 1 and hstateen0.MT = 0. HLV with hstatus.MTAG_I = 1 and HLVX never trap",
+        ),
+        "csrw CSR_VSATP, x0",
+        "csrw CSR_HGATP, x0",
+        # HS-mode (SPVP = 1, henvcfg.MT_MODE = Tag4, henvcfg.PMM)
+        f"LI(x{tmp}, {hlsv_spvp:#x})",
+        f"csrs CSR_HSTATUS, x{tmp}",
+        *_set_pmm(tmp, "SSNPM"),
+        f"LI(x{val}, {mt_bits:#x})",
+        f"or x{tmp}, x{tmp}, x{val}",
+        f"csrs CSR_HENVCFG, x{tmp}",
+        *set_stateen(0, 1),
+        *_check_pointer(ptr, tmp, mt_mode, REGULAR_CHUNK, bad_tag),
+        "RVTEST_TSBI_GOTO_SMODE",
+        f"LI(x{reg}, {RD_CANARY:#x})",
+        *_regular_access(test_data, cg, "cp_stateen_mt_hlsv", "HS_m0_hlv", "+h", [f"hlv.d x{reg}, (x{ptr})"]),
+        write_sigupd(reg, test_data),
+        f"LI(x{val}, 0x2233445566778899)",
+        *_regular_access(test_data, cg, "cp_stateen_mt_hlsv", "HS_m0_hsv", "+h", [f"hsv.d x{val}, (x{ptr})"]),
+        # HLVX is always unchecked -> no trap even with mstateen0.MT = 0
+        f"LA(x{tmp}, {CHECK_DATA} + {16 * REGULAR_CHUNK})",
+        f"LI(x{reg}, {RD_CANARY:#x})",
+        *_regular_access(test_data, cg, "cp_stateen_mt_hlsv", "HS_m0_hlvx", "+h", [f"hlvx.wu x{reg}, (x{tmp})"]),
+        write_sigupd(reg, test_data),
+        # With hstatus.MTAG_I = 1, HLV is unchecked -> no trap even with mstateen0.MT = 0
+        f"LI(x{tmp}, {hlsv_mtag_i:#x})",
+        f"csrs CSR_HSTATUS, x{tmp}",
+        f"LI(x{reg}, {RD_CANARY:#x})",
+        *_regular_access(test_data, cg, "cp_stateen_mt_hlsv", "HS_m0_hlv_mtag_i", "+h", [f"hlv.d x{reg}, (x{ptr})"]),
+        write_sigupd(reg, test_data),
+        f"csrc CSR_HSTATUS, x{tmp}",
+        "RVTEST_TSBI_GOTO_MMODE",
+        # m1_h0 in HS-mode (V = 0): hstateen0.MT = 0 does NOT gate HS-mode HLV/HSV (matching succeeds, mismatching
+        # raises software check, proving tag checking is active rather than silently disabled)
+        *set_stateen(1, 0),
+        *_check_pointer(ptr, tmp, mt_mode, REGULAR_CHUNK, good_tag),
+        *_check_pointer(save, tmp, mt_mode, REGULAR_CHUNK, bad_tag),
+        "RVTEST_TSBI_GOTO_SMODE",
+        f"LI(x{reg}, {RD_CANARY:#x})",
+        *_regular_access(test_data, cg, "cp_stateen_mt_hlsv", "HS_m1_h0_hlv", "+h", [f"hlv.d x{reg}, (x{ptr})"]),
+        write_sigupd(reg, test_data),
+        f"LI(x{val}, 0x33445566778899aa)",
+        *_regular_access(test_data, cg, "cp_stateen_mt_hlsv", "HS_m1_h0_hsv", "+h", [f"hsv.d x{val}, (x{ptr})"]),
+        f"LI(x{reg}, {RD_CANARY:#x})",
+        *_regular_access(
+            test_data, cg, "cp_stateen_mt_hlsv", "HS_m1_h0_hlv_mismatch", "+h", [f"hlv.d x{reg}, (x{save})"]
+        ),
+        write_sigupd(reg, test_data),
+        "RVTEST_TSBI_GOTO_MMODE",
+        f"LI(x{tmp}, {mt_clear | pmm_clear:#x})",
+        f"csrc CSR_HENVCFG, x{tmp}",
+        f"LI(x{tmp}, {hlsv_spvp:#x})",
+        f"csrc CSR_HSTATUS, x{tmp}",
+        # HU-mode (hstatus.HU = 1, SPVP = 0, VUMT_MODE = Tag4, HUPMM set)
+        *_set_pmm(tmp, "SSNPM"),
+        f"slli x{tmp}, x{tmp}, {48 - PMM_LSB}",
+        f"LI(x{val}, {hlsv_hu | (mt_mode << VUMT_MODE_LSB):#x})",
+        f"or x{tmp}, x{tmp}, x{val}",
+        f"csrs CSR_HSTATUS, x{tmp}",
+        *set_stateen(0, 1),
+        *_check_pointer(ptr, tmp, mt_mode, REGULAR_CHUNK, bad_tag),
+        "RVTEST_TSBI_GOTO_UMODE",
+        f"LI(x{reg}, {RD_CANARY:#x})",
+        *_regular_access(test_data, cg, "cp_stateen_mt_hlsv", "HU_m0_hlv", "+h", [f"hlv.d x{reg}, (x{ptr})"]),
+        write_sigupd(reg, test_data),
+        f"LI(x{val}, 0x445566778899aabb)",
+        *_regular_access(test_data, cg, "cp_stateen_mt_hlsv", "HU_m0_hsv", "+h", [f"hsv.d x{val}, (x{ptr})"]),
+        "RVTEST_TSBI_GOTO_MMODE",
+        *set_stateen(1, 0),
+        *_check_pointer(ptr, tmp, mt_mode, REGULAR_CHUNK, good_tag),
+        *_check_pointer(save, tmp, mt_mode, REGULAR_CHUNK, bad_tag),
+        "RVTEST_TSBI_GOTO_UMODE",
+        f"LI(x{reg}, {RD_CANARY:#x})",
+        *_regular_access(test_data, cg, "cp_stateen_mt_hlsv", "HU_m1_h0_hlv", "+h", [f"hlv.d x{reg}, (x{ptr})"]),
+        write_sigupd(reg, test_data),
+        f"LI(x{val}, 0x5566778899aabbcc)",
+        *_regular_access(test_data, cg, "cp_stateen_mt_hlsv", "HU_m1_h0_hsv", "+h", [f"hsv.d x{val}, (x{ptr})"]),
+        f"LI(x{reg}, {RD_CANARY:#x})",
+        *_regular_access(
+            test_data, cg, "cp_stateen_mt_hlsv", "HU_m1_h0_hlv_mismatch", "+h", [f"hlv.d x{reg}, (x{save})"]
+        ),
+        write_sigupd(reg, test_data),
+        "RVTEST_TSBI_GOTO_MMODE",
+        f"LI(x{tmp}, {hlsv_hu | (0b11 << VUMT_MODE_LSB) | (0b11 << 48):#x})",
+        f"csrc CSR_HSTATUS, x{tmp}",
+    ]
+    lines += gated(
+        hlsv_lines,
+        f"defined(H_SUPPORTED) && defined(SVATAG_SUPPORTED) && defined(SSNPM_SUPPORTED) && ({NO_BARE_VITT_RANGE})",
+    )
+
+    # Clear mstatus.MTAG_I before M-mode MPRV = 1 tests (M-mode is never gated by mstateen0.MT)
+    lines += [
+        f"LI(x{tmp}, {mtag_i:#x})",
+        f"csrc mstatus, x{tmp}",
+        *gated(
+            [
+                comment_banner(
+                    "cp_stateen_mt_mprv",
+                    "M-mode MPRV = 1 (MPP = S) is never gated by mstateen0.MT = 0: matching ld/sd succeed,\n"
+                    f"mismatching ld/sd raise {SW_CHECK_TEXT} (not illegal instruction)",
+                ),
+                *set_stateen(0, 1),
+                *_set_pmm(tmp, "SMNPM"),
+                f"LI(x{val}, {mt_bits:#x})",
+                f"or x{tmp}, x{tmp}, x{val}",
+                f"csrs menvcfg, x{tmp}",
+                f"LI(x{tmp}, MSTATUS_MPP)",
+                f"csrc mstatus, x{tmp}",
+                f"LI(x{save}, MSTATUS_MPRV | {1 << 11:#x})",
+                *_check_pointer(ptr, tmp, mt_mode, REGULAR_CHUNK, good_tag),
+                f"LI(x{reg}, {RD_CANARY:#x})",
+                f"csrs mstatus, x{save}",
+                test_data.add_testcase("M_m0_mprv_ld_match", "cp_stateen_mt_mprv", cg),
+                f"ld x{reg}, 0(x{ptr})",
+                f"csrc mstatus, x{save}",
+                write_sigupd(reg, test_data),
+                f"LI(x{val}, 0x66778899aabbccdd)",
+                f"csrs mstatus, x{save}",
+                test_data.add_testcase("M_m0_mprv_sd_match", "cp_stateen_mt_mprv", cg),
+                f"sd x{val}, 8(x{ptr})",
+                f"csrc mstatus, x{save}",
+                *_record_via_sp(test_data, ptr, 8, reg, tmp),
+                *_check_pointer(ptr, tmp, mt_mode, REGULAR_CHUNK, bad_tag),
+                f"LI(x{reg}, {RD_CANARY:#x})",
+                f"csrs mstatus, x{save}",
+                test_data.add_testcase("M_m0_mprv_ld_mismatch", "cp_stateen_mt_mprv", cg),
+                f"ld x{reg}, 0(x{ptr})",
+                f"csrc mstatus, x{save}",
+                write_sigupd(reg, test_data),
+                f"LI(x{val}, 0x778899aabbccddee)",
+                f"csrs mstatus, x{save}",
+                test_data.add_testcase("M_m0_mprv_sd_mismatch", "cp_stateen_mt_mprv", cg),
+                f"sd x{val}, 8(x{ptr})",
+                f"csrc mstatus, x{save}",
+                *_record_via_sp(test_data, ptr, 8, reg, tmp),
+                f"LI(x{tmp}, {mt_clear | pmm_clear:#x})",
+                f"csrc menvcfg, x{tmp}",
+            ],
+            f"defined(SVATAG_SUPPORTED) && defined(SMNPM_SUPPORTED) && ({NO_BARE_VITT_RANGE})",
+        ),
+    ]
+
+    # Paged (Sv39) test in S-mode: tagged-data page traps via stateen (illegal instruction, NOT tag page fault)
+    # when mstateen0.MT = 0; untagged page inside svitts's VITT range does NOT trap when mstateen0.MT = 0
+    # (no VITT-range side channel), and DOES raise a load access fault when mstateen0.MT = 1.
+    stateen_tagged_va = SETTAG_VA + 0x4_0000
+    stateen_untagged_va = SETTAG_VA + 0x4_1000
+    stateen_svitts = (stateen_untagged_va - VITT_RANGE_S_OFFSET[mt_mode]) & MASK64
+    paged_regs = (tmp, val, save)
+    paged_lines = [
+        comment_banner(
+            "cp_stateen_mt_paged",
+            "In S-mode with Sv39 and svitts placing S-mode's VITT range at the untagged page:\n"
+            "- mstateen0.MT = 0: load on untagged page in VITT range succeeds (no VITT leak); load on\n"
+            "  tagged-data page raises illegal instruction (not load page fault at non-canonical mc_tag_va).\n"
+            "- mstateen0.MT = 1: load on untagged page in VITT range raises load access fault (cause 5)",
+        ),
+        *create_page_mapping(
+            SV39,
+            leaf_level=0,
+            leaf_flags=MTAG_TAGGED_FLAGS,
+            virtual_address=hex(stateen_tagged_va),
+            physical_address=CHECK_DATA,
+            regs=paged_regs,
+        ),
+        *write_pte(
+            SV39,
+            level=0,
+            flags=PteFlags(execute=False),
+            virtual_address=hex(stateen_untagged_va),
+            physical_address=CHECK_DATA,
+            regs=paged_regs,
+        ),
+        "sfence.vma",
+        SV39.satp_setup,
+        "sfence.vma",
+        f"LI(x{tmp}, {stateen_svitts:#x})",
+        f"csrw CSR_SVITTS, x{tmp}",
+        *_set_pmm(tmp, "SMNPM"),
+        f"LI(x{val}, {mt_bits:#x})",
+        f"or x{tmp}, x{tmp}, x{val}",
+        f"csrs menvcfg, x{tmp}",
+        *set_stateen(0, 1),
+        f"LI(x{ptr}, {_tag_field(bad_tag, mt_mode) | stateen_untagged_va:#x})",
+        f"LI(x{save}, {_tag_field(bad_tag, mt_mode) | stateen_tagged_va:#x})",
+        "RVTEST_TSBI_GOTO_SMODE",
+        f"LI(x{reg}, {RD_CANARY:#x})",
+        test_data.add_testcase("S_m0_sv39_untagged_in_vitt", "cp_stateen_mt_paged", cg),
+        f"ld x{reg}, 0(x{ptr})    # untagged page in blocked VITT range: no trap",
+        write_sigupd(reg, test_data),
+        f"LI(x{reg}, {RD_CANARY:#x})",
+        test_data.add_testcase("S_m0_sv39_tagged", "cp_stateen_mt_paged", cg),
+        f"ld x{reg}, 0(x{save})    # tagged-data page with blocked svitts: illegal instruction",
+        write_sigupd(reg, test_data),
+        "RVTEST_TSBI_GOTO_MMODE",
+        *set_stateen(1, 1),
+        "RVTEST_TSBI_GOTO_SMODE",
+        f"LI(x{reg}, {RD_CANARY:#x})",
+        test_data.add_testcase("S_m1_sv39_untagged_in_vitt", "cp_stateen_mt_paged", cg),
+        f"ld x{reg}, 0(x{ptr})    # untagged page in VITT range with MT=1: load access fault",
+        write_sigupd(reg, test_data),
+        "RVTEST_TSBI_GOTO_MMODE",
+        "csrw satp, x0",
+        "sfence.vma",
+        f"LI(x{tmp}, {mt_clear | pmm_clear:#x})",
+        f"csrc menvcfg, x{tmp}",
+    ]
+    lines += gated(paged_lines, "defined(SVATAG_SUPPORTED) && defined(SMNPM_SUPPORTED) && defined(SV39_SUPPORTED)")
+
+    # Restore stateen MT bits and clear Zimt/Svatag CSRs
+    lines += set_stateen(1, 1)
+    for _, macro, _, guard in STATEEN_MT_CSRS + STATEEN_MT_M_CSRS:
+        lines += gated([f"csrw {macro}, x0"], guard)
+    test_data.int_regs.return_registers([mt, reg, ptr, tmp, val, save])
+    return lines
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Memory tagging enabled
 # ---------------------------------------------------------------------------------------------------------------
@@ -1235,8 +1676,8 @@ def _restore(fields: list[str], masks: list[str], val: int, tmp: int) -> list[st
     return lines
 
 
-# The M-mode CSRs of _configure and _restore
-M_MODE_CSRS = ("menvcfg", *MTAGEXCLUDE["m"], *MTAGEXCLUDE["menv"])
+# The M-mode CSRs of _configure, _restore, and M+U tests
+M_MODE_CSRS = ("menvcfg", "CSR_MVITT", *MTAGEXCLUDE["m"], *MTAGEXCLUDE["menv"])
 
 
 def _via_tsbi(lines: list[str]) -> list[str]:
@@ -2500,11 +2941,12 @@ def _unchecked_access_tests(
     test_data: TestData, cg: str, mode: str, mt_mode: int, mt: tuple[list[str], list[str]] = NO_MT, m_mode: bool = False
 ) -> list[str]:
     """Accesses that implicit tag checks do not cover, of data chunk UNCHECKED_CHUNK, whose tag is GOOD_TAG, with a
-    pointer tag that does not match: prefetch.r and prefetch.w through a pointer with BAD_TAG and, in M-mode, cbo.clean
-    and cbo.flush and HLV/HSV through one without a pointer tag (pointer masking need not apply to them). HLV/HSV are
-    checked with the memory tagging of their guest mode, not M-mode's: VU-mode's (hstatus.SPVP = 0), senvcfg.MT_MODE,
-    which stays disabled here. No exception. In M-mode, record the value that hlv.d loads and memory (the prefetches,
-    which access no memory, record nothing)."""
+    pointer tag that does not match (issue #136): prefetch.i, prefetch.r, prefetch.w (Zicbop) and cbo.clean, cbo.flush,
+    cbo.inval (Zicbom) through a pointer with BAD_TAG (pointer masking still masks rs1, no tag check), and, in M-mode,
+    HLV/HSV through one without a pointer tag. HLV/HSV are checked with the memory tagging of their guest mode, not
+    M-mode's: VU-mode's (hstatus.SPVP = 0), senvcfg.MT_MODE, which stays disabled here. No exception. In M-mode, record
+    the value that hlv.d loads and memory (cbo.flush cleans the block before cbo.inval so cbo.inval cannot discard
+    dirty data)."""
     name = MT_NAMES[mt_mode]
     mt_on, mt_off = mt
     ptr, val, tmp, save = test_data.int_regs.get_registers(4)
@@ -2521,10 +2963,10 @@ def _unchecked_access_tests(
         comment_banner(
             f"cp_unchecked_access ({mode}, {name})",
             f"In {mode}-mode with {TAG_BITS[mt_mode]}-bit tags, accesses that implicit tag checks do not cover, with a\n"
-            "pointer tag that does not match: prefetches"
+            "pointer tag that does not match: prefetch.i/r/w, cbo.clean, cbo.flush, cbo.inval"
             + (
-                ", cbo.clean, cbo.flush and HLV/HSV (whose VU-mode memory\ntagging is disabled). No exception. Record "
-                "the value that hlv.d loads and memory"
+                " and HLV/HSV (whose\nVU-mode memory tagging is disabled). No exception. Record the value that hlv.d "
+                "loads and memory"
                 if m_mode
                 else ". No exception"
             ),
@@ -2533,23 +2975,34 @@ def _unchecked_access_tests(
             [
                 *_check_pointer(ptr, tmp, mt_mode, UNCHECKED_CHUNK, BAD_TAG[mt_mode]),
                 *accesses(
-                    [("prefetch_r", f"prefetch.r 0(x{ptr})"), ("prefetch_w", f"prefetch.w 0(x{ptr})")], "+zicbop"
+                    [
+                        ("prefetch_i", f"prefetch.i 0(x{ptr})"),
+                        ("prefetch_r", f"prefetch.r 0(x{ptr})"),
+                        ("prefetch_w", f"prefetch.w 0(x{ptr})"),
+                    ],
+                    "+zicbop",
                 ),
             ],
             "defined(ZICBOP_SUPPORTED)",
+        ),
+        *gated(
+            [
+                *_check_pointer(ptr, tmp, mt_mode, UNCHECKED_CHUNK, BAD_TAG[mt_mode]),
+                *accesses(
+                    [
+                        ("cbo_clean", f"cbo.clean (x{ptr})"),
+                        ("cbo_flush", f"cbo.flush (x{ptr})"),
+                        ("cbo_inval", f"cbo.inval (x{ptr})"),
+                    ],
+                    "+zicbom",
+                ),
+            ],
+            "defined(ZICBOM_SUPPORTED)",
         ),
     ]
     if m_mode:
         lines += [
             f"LA(x{ptr}, {base})",
-            # Each record is inside the gate of the testcase it is labeled with
-            *gated(
-                [
-                    *accesses([("cbo_clean", f"cbo.clean (x{ptr})"), ("cbo_flush", f"cbo.flush (x{ptr})")], "+zicbom"),
-                    *_record_via_sp(test_data, ptr, 0, val, save),
-                ],
-                "defined(ZICBOM_SUPPORTED)",
-            ),
             # V-mode loads and stores with Bare translation (vsatp and hgatp) in the VU-mode of hstatus.SPVP = 0, whose
             # memory tagging (senvcfg.MT_MODE) is disabled: M-mode's does not apply to them
             *gated(
@@ -2906,13 +3359,24 @@ def _m_checked_mprv_regular_tests(test_data: TestData, cg: str, mt_mode: int) ->
             *[line for dword in (0, 56) for line in _record_via_sp(test_data, good, dword, val, save)],
             *with_mprv("cbo_zero", "+zicboz", [f"cbo.zero (x{good})"]),
             *[line for dword in (0, 56) for line in _record_via_sp(test_data, good, dword, val, save)],
-            # Only the last chunk of the block mismatching, through a pointer into its first chunk with the matching tag
+            # Only the last chunk of the block mismatching, through a pointer into its first chunk with the matching
+            # tag. Per issue #132 (Option B), passing chunks (0..2) may have an unspecified subset of bytes zeroed
+            # before trapping, while bytes in the failing chunk (chunk 3: offsets 48, 56) must remain unchanged.
             *_fill_via_sp(good, val, save, tuple((dword, CBO_ZERO_PATTERN) for dword in range(0, 64, 8))),
             *_check_tags(mt_mode, save, tmp),
             *set_chunk_tag(CBO_ZERO_CHUNK + 3, bad_tag),
             *with_mprv("cbo_zero_last_chunk_mismatch", "+zicboz", [f"cbo.zero (x{good})"]),
             *set_chunk_tag(CBO_ZERO_CHUNK + 3, good_tag),
-            *[line for dword in (0, 56) for line in _record_via_sp(test_data, good, dword, val, save)],
+            *[line for dword in (48, 56) for line in _record_via_sp(test_data, good, dword, val, save)],
+            # Only the first chunk mismatching, through a pointer into the last chunk with the matching tag:
+            # bytes in the failing chunk (chunk 0: offsets 0, 8) must remain unchanged.
+            *_fill_via_sp(good, val, save, tuple((dword, CBO_ZERO_PATTERN) for dword in range(0, 64, 8))),
+            *_check_pointer(ptr, tmp, mt_mode, CBO_ZERO_CHUNK + 3, good_tag, 4),
+            *_check_tags(mt_mode, save, tmp),
+            *set_chunk_tag(CBO_ZERO_CHUNK, bad_tag),
+            *with_mprv("cbo_zero_first_chunk_mismatch", "+zicboz", [f"cbo.zero (x{ptr})"]),
+            *set_chunk_tag(CBO_ZERO_CHUNK, good_tag),
+            *[line for dword in (0, 8) for line in _record_via_sp(test_data, good, dword, val, save)],
         ],
         "defined(ZICBOZ_SUPPORTED)",
     )
@@ -2979,6 +3443,7 @@ def _m_checked_mprv_regular_tests(test_data: TestData, cg: str, mt_mode: int) ->
             *with_mprv("vleff_trimmed", "+v", [f"vle64ff.v v24, (x{val})"]),
             f"csrr x{val}, vl",
             write_sigupd(val, test_data),
+            *vstart(),
             *_record_vreg(test_data, val, 24, 1),
             *set_vector_tag(good_tag),
             # vsse_partial stored element 0 at good + 0, and not element 1 at good + 16
@@ -3013,6 +3478,11 @@ def _m_checked_mprv_regular_tests(test_data: TestData, cg: str, mt_mode: int) ->
             *set_vector_tag(bad_tag),
             *canary(),
             *with_mprv("vle_masked", "+v", [f"vle64.v v24, (x{ptr}), v0.t"]),
+            *_record_vreg(test_data, val, 24),
+            *canary(),
+            *with_mprv("vleff_masked", "+v", [f"vle64ff.v v24, (x{ptr}), v0.t"]),
+            f"csrr x{val}, vl",
+            write_sigupd(val, test_data),
             *_record_vreg(test_data, val, 24),
             *canary(),
             f"LI(x{tmp}, 16)",
@@ -3335,18 +3805,19 @@ def _trigger_defines() -> list[str]:
 
 
 def _m_trigger_tests(test_data: TestData, cg: str, mt_mode: int) -> list[str]:
-    """Sdtrig and the implicit tag checks, in M-mode with mstatus.MPRV = 1 and MPP = S: the accesses are checked with
-    S-mode's MT_MODE (menvcfg) and tag table (svitts), whose address translation is Bare, while M-mode, whose trap
-    handler takes their exceptions, keeps memory tagging disabled; triggers match them in M-mode, the mode the hart is
-    in. The first mcontrol6 trigger (ZIMT_MCONTROL6_TRIGGER), of M-mode (and S-mode where its s bit is writable) with
-    the breakpoint action, on the address of an access with a mismatching pointer tag: a breakpoint exception (cause 3,
-    xtval the address), as a data address breakpoint has priority over the tag check. A load trigger for ld, lr.d,
-    amoadd.d, vle64.v, and vlse64.v, vluxei64.v and vle64ff.v on element 0; a store trigger for sd, sc.d, amoadd.d,
-    vse64.v and cbo.zero, through and on the 256-byte aligned base of its block. The sc.d holds the reservation of an
-    lr.d through the matching pointer tag just before it, as the Debug spec leaves it unspecified whether a failing sc
-    matches store triggers. A load trigger on the tag byte of the chunk of ld, sd and amoadd.d: none with the matching
-    pointer tag, a software-check exception with a mismatching one, as the tag loads of the check are not matched by
-    triggers; also none for a matching LR/SC pair, vse64.v and cbo.zero. Record rd and memory.
+    """Sdtrig and memory tagging (riscv-memory-tagging issue #142), in M-mode with mstatus.MPRV = 1 and MPP = S:
+    the accesses are checked with S-mode's MT_MODE (menvcfg) and tag table (svitts), whose address translation is
+    Bare, while M-mode, whose trap handler takes their exceptions, keeps memory tagging disabled; triggers match them
+    in M-mode, the mode the hart is in.
+    - A load or store address trigger on the data address of a checked access with a mismatching pointer tag raises a
+      breakpoint exception (cause 3, mtval = va) before the tag check.
+    - Q1 (Option B): a load address trigger on mc_tag_va matches the implicit load tag operation of checked regular
+      loads and stores (ld, sd, lr.d, sc.d, amoadd.d, cbo.zero, vle64.v, vse64.v, and vle64ff.v element 1 with
+      vstart = 1 and vl unmodified), raising a breakpoint (cause 3, mtval = mc_tag_va) before the tag comparison.
+      Store triggers on mc_tag_va do not match load tag operations, and unchecked accesses (mstatus.MTAG_I = 1,
+      sp-relative) perform no load tag and never match triggers at mc_tag_va.
+    - Q2 (Option A): checktag and settag (run in M-mode with mseccfg.MT_MODE and mvitt when Smvatag + Smmpm are
+      supported) never match load or store triggers at either the chunk VA or mc_tag_va.
 
     Like the Sdtrig tests, these assume that load and store address triggers fire before the access, the timing that
     the Debug spec suggests: mcontrol6 triggers may fire whenever it is convenient, and the priority of a breakpoint
@@ -3387,17 +3858,14 @@ def _m_trigger_tests(test_data: TestData, cg: str, mt_mode: int) -> list[str]:
 
     lines = [
         comment_banner(
-            f"cp_trigger_before_check, cp_trigger_amo_xsl, cp_trigger_tag_load (M, {name})",
+            f"cp_trigger_before_check, cp_trigger_amo_xsl, cp_trigger_tag_load, cp_trigger_tag_ops (M, {name})",
             f"In M-mode with mstatus.MPRV = 1 and MPP = S, and {TAG_BITS[mt_mode]}-bit tags in S-mode\n"
-            "(menvcfg.MT_MODE, svitts), with the first mcontrol6 trigger, of M-mode, with the breakpoint action: on\n"
-            "the address of ld, sd, lr.d, sc.d, amoadd.d (a store and a load trigger), cbo.zero, vle64.v, vse64.v,\n"
-            "vlse64.v, vluxei64.v and vle64ff.v with a mismatching pointer tag, a breakpoint exception (cause 3,\n"
-            "mtval the address) before the tag check, rd, vd and memory unchanged (the sc.d holds the reservation\n"
-            "of an lr.d through the matching pointer tag); a load trigger on the tag byte of the chunk of ld, sd\n"
-            f"and amoadd.d: none with the matching pointer tag, a {SW_CHECK_TEXT} with a\n"
-            "mismatching one, as the tag loads of the tag check do not match triggers; none for a matching LR/SC\n"
-            "pair, vse64.v and cbo.zero either. Record rd and memory. Load and store address triggers are assumed\n"
-            "to fire before the access (the suggested timing)",
+            "(menvcfg.MT_MODE, svitts), with the first mcontrol6 trigger, of M-mode, with the breakpoint action:\n"
+            "- Data address trigger on ld, sd, lr.d, sc.d, amoadd.d (store and load), cbo.zero, vle64.v, vse64.v,\n"
+            "  vlse64.v, vluxei64.v and vle64ff.v with mismatching tag: breakpoint (cause 3) before tag check.\n"
+            "- Load address trigger on mc_tag_va (issue #142 Q1): matches load tag of checked accesses (breakpoint\n"
+            "  with mtval = mc_tag_va); store trigger on mc_tag_va and unchecked accesses (MTAG_I, sp) do not.\n"
+            "- checktag and settag (issue #142 Q2): never match load or store triggers at va or mc_tag_va",
         ),
         *_check_vitt("CSR_SVITTS", mt_mode, (save, tmp, val)),
         *_check_fill(mt_mode, save, tmp),
@@ -3603,7 +4071,11 @@ def _m_trigger_tests(test_data: TestData, cg: str, mt_mode: int) -> list[str]:
         ],
         "defined(V_SUPPORTED)",
     )
-    # The tag loads of the check do not match triggers
+    # Per riscv-memory-tagging issue #142 (Q1: Option B), the load tag operations of a checked regular load or store
+    # match Sdtrig load triggers at mc_tag_va (for both matching and mismatching pointer tags), raising a breakpoint
+    # exception (cause 3, mtval = mc_tag_va) before the tag comparison with rd/vd/memory unchanged. Store triggers at
+    # mc_tag_va do NOT match load tag operations, and unchecked accesses (sp-based, MTAG_I = 1) perform no load tag
+    # operation and never match triggers at mc_tag_va.
     lines += [
         *_check_pointer(good, tmp, mt_mode, REGULAR_CHUNK, good_tag),
         *_check_pointer(ptr, tmp, mt_mode, REGULAR_CHUNK, bad_tag),
@@ -3649,6 +4121,53 @@ def _m_trigger_tests(test_data: TestData, cg: str, mt_mode: int) -> list[str]:
         ),
         *_record_via_sp(test_data, good, 0, val, save),
         *_check_tags(mt_mode, save, tmp),
+        # Store trigger at mc_tag_va does NOT match load tag operations of checked loads or stores
+        f"LI(x{val}, {RD_CANARY:#x})",
+        *triggered(
+            "ld_tag_store_trigger",
+            "cp_trigger_tag_store_no_match",
+            "+zicsr",
+            TRIGGER_STORE,
+            tag_address(REGULAR_CHUNK),
+            f"ld x{val}, 0(x{good})",
+        ),
+        write_sigupd(val, test_data),
+        f"LI(x{val}, {0x0123456789ABCDEF if mt_mode == MT_TAG4 else 0x1122334455667788:#x})",
+        *triggered(
+            "sd_tag_store_trigger",
+            "cp_trigger_tag_store_no_match",
+            "+zicsr",
+            TRIGGER_STORE,
+            tag_address(REGULAR_CHUNK),
+            f"sd x{val}, 0(x{good})",
+        ),
+        *_record_via_sp(test_data, good, 0, val, save),
+        *_check_tags(mt_mode, save, tmp),
+        # Unchecked accesses (mstatus.MTAG_I = 1, and sp-relative) perform no load tag and never match triggers at mc_tag_va
+        f"LI(x{val}, {RD_CANARY:#x})",
+        *triggered(
+            "ld_mtag_i_tag_trigger",
+            "cp_trigger_unchecked_tag",
+            "+zicsr",
+            TRIGGER_LOAD,
+            tag_address(REGULAR_CHUNK),
+            f"ld x{val}, 0(x{ptr})",
+            (f"LI(x{tmp}, {1 << MSTATUS_MTAG_I_BIT:#x})", f"csrs mstatus, x{tmp}"),
+        ),
+        f"LI(x{tmp}, {1 << MSTATUS_MTAG_I_BIT:#x})",
+        f"csrc mstatus, x{tmp}",
+        write_sigupd(val, test_data),
+        *arm(TRIGGER_LOAD, tag_address(REGULAR_CHUNK)),
+        f"csrs mstatus, x{mprv}",
+        f"mv x{save}, sp",
+        f"mv sp, x{ptr}",
+        test_data.add_testcase(f"M_{name}_ld_sp_tag_trigger", "cp_trigger_unchecked_tag", cg),
+        f"ld x{val}, 0(sp)",
+        f"mv sp, x{save}",
+        f"csrc mstatus, x{mprv}",
+        "csrw tdata1, x0    # disarm",
+        write_sigupd(val, test_data),
+        *_check_tags(mt_mode, save, tmp),
     ]
     lines += gated(
         [
@@ -3679,19 +4198,34 @@ def _m_trigger_tests(test_data: TestData, cg: str, mt_mode: int) -> list[str]:
         ],
         "defined(ZAAMO_SUPPORTED)",
     )
-    # A matching LR/SC pair (a constrained sequence; the sc rewrites the value loaded, and whether it succeeds is not
-    # recorded), vse64.v and cbo.zero (last: it zeroes its block) with the load trigger on their tag byte: performed
+    # lr.d and sc.d separately under a load trigger at mc_tag_va: each takes a breakpoint exception
     lines += gated(
         [
             f"LI(x{val}, {RD_CANARY:#x})",
+            *triggered(
+                "lr_tag_trigger_match",
+                "cp_trigger_tag_load",
+                "+zalrsc",
+                TRIGGER_LOAD,
+                tag_address(REGULAR_CHUNK),
+                f"lr.d x{val}, (x{good})",
+            ),
+            write_sigupd(val, test_data),
+            # Constrained LR/SC sequence with load trigger already armed on mc_tag_va:
+            # lr.d through sp (unchecked -> no load tag, no trigger, establishes reservation),
+            # restore sp with a single integer mv before sc.d traps, then checked sc.d through good -> breakpoint
             *arm(TRIGGER_LOAD, tag_address(REGULAR_CHUNK)),
+            f"LI(x{val}, {RD_CANARY:#x})",
             ".option push",
             ".option arch, +zalrsc",
             f"csrs mstatus, x{mprv}",
-            test_data.add_testcase(f"M_{name}_lr_tag_trigger_match", "cp_trigger_tag_load", cg),
-            f"lr.d x{val}, (x{good})",
+            f"mv x{save}, sp",
+            f"mv sp, x{good}",
+            f"lr.d x{tmp}, (sp)",
+            f"xori x{tmp}, x{tmp}, -1    # distinct value so an erroneous store before breakpoint is visible",
+            f"mv sp, x{save}",
             test_data.add_testcase(f"M_{name}_sc_tag_trigger_match", "cp_trigger_tag_load", cg),
-            f"sc.d x{tmp}, x{val}, (x{good})",
+            f"sc.d x{val}, x{tmp}, (x{good})",
             f"csrc mstatus, x{mprv}",
             ".option pop",
             "csrw tdata1, x0    # disarm",
@@ -3713,6 +4247,19 @@ def _m_trigger_tests(test_data: TestData, cg: str, mt_mode: int) -> list[str]:
             f"vmv.v.x v24, x{val}",
             ".option pop",
             *triggered(
+                "vle_tag_trigger_match",
+                "cp_trigger_tag_load",
+                "+v",
+                TRIGGER_LOAD,
+                tag_address(VECTOR_CHUNK),
+                f"vle64.v v24, (x{good})",
+            ),
+            f"csrr x{val}, vstart",
+            write_sigupd(val, test_data),
+            "csrw vstart, x0",
+            *_record_vreg(test_data, val, 24),
+            *_check_tags(mt_mode, save, tmp),
+            *triggered(
                 "vse_tag_trigger_match",
                 "cp_trigger_tag_load",
                 "+v",
@@ -3720,7 +4267,29 @@ def _m_trigger_tests(test_data: TestData, cg: str, mt_mode: int) -> list[str]:
                 tag_address(VECTOR_CHUNK),
                 f"vse64.v v24, (x{good})",
             ),
+            f"csrr x{val}, vstart",
+            write_sigupd(val, test_data),
+            "csrw vstart, x0",
             *[line for dword in (0, 8) for line in _record_via_sp(test_data, good, dword, val, save)],
+            *_check_tags(mt_mode, save, tmp),
+            # Fault-only-first vle64ff.v: load trigger on element 1's mc_tag_va (chunk 60 = VECTOR_CHUNK + 2,
+            # distinct tag byte from element 0's chunk 59 = VECTOR_CHUNK + 1) takes breakpoint with vstart = 1
+            # and leaves vl = 2 unmodified (does not trim vl)
+            *_check_pointer(good, tmp, mt_mode, VECTOR_CHUNK + 1, good_tag, 8),
+            *triggered(
+                "vleff_elem1_tag_trigger",
+                "cp_trigger_tag_load_vleff_elem1",
+                "+v",
+                TRIGGER_LOAD,
+                tag_address(VECTOR_CHUNK + 2),
+                f"vle64ff.v v24, (x{good})",
+            ),
+            f"csrr x{val}, vl",
+            write_sigupd(val, test_data),
+            f"csrr x{val}, vstart",
+            write_sigupd(val, test_data),
+            "csrw vstart, x0",
+            *_record_vreg(test_data, val, 24, 1),
             *_check_tags(mt_mode, save, tmp),
         ],
         "defined(V_SUPPORTED)",
@@ -3743,6 +4312,46 @@ def _m_trigger_tests(test_data: TestData, cg: str, mt_mode: int) -> list[str]:
         ],
         "defined(ZICBOZ_SUPPORTED)",
     )
+    # Per riscv-memory-tagging issue #142 (Q2: Option A), checktag and settag NEVER match Sdtrig load or store
+    # triggers, neither at the chunk address derived from rs1 nor at mc_tag_va (including 4-bit settag RMW reads).
+    # Run in M-mode (MPRV = 0) with mseccfg.MT_MODE enabled only around each tag op.
+    tag_op_lines = [
+        *_check_vitt("CSR_MVITT", mt_mode, (save, tmp, val)),
+        *_set_pmm(tmp, "SMMPM"),
+        f"csrs mseccfg, x{tmp}",
+        *_check_pointer(good, tmp, mt_mode, REGULAR_CHUNK, good_tag),
+        *_check_pointer(ptr, tmp, mt_mode, REGULAR_CHUNK, bad_tag),
+    ]
+    for where_name, addr_fn in (("va", data_address), ("tag_va", tag_address)):
+        for xsl_name, xsl in (("load", TRIGGER_LOAD), ("store", TRIGGER_STORE)):
+            tag_op_lines += [
+                *arm(xsl, addr_fn(REGULAR_CHUNK)),
+                f"LI(x{tmp}, {mt})",
+                f"csrs mseccfg, x{tmp}",
+                test_data.add_testcase(f"M_{name}_checktag_{xsl_name}_{where_name}", "cp_trigger_tag_ops", cg),
+                f"checktag x{good}, 0",
+                f"csrc mseccfg, x{tmp}",
+                "csrw tdata1, x0",
+                *arm(xsl, addr_fn(REGULAR_CHUNK)),
+                f"LI(x{tmp}, {mt})",
+                f"csrs mseccfg, x{tmp}",
+                test_data.add_testcase(f"M_{name}_settag_{xsl_name}_{where_name}", "cp_trigger_tag_ops", cg),
+                f"settag x{ptr}, 0",
+                f"csrc mseccfg, x{tmp}",
+                "csrw tdata1, x0",
+                # Record the tag byte to verify settag wrote bad_tag, then restore good_tag
+                *tag_address(REGULAR_CHUNK),
+                f"lbu x{val}, 0(x{tmp})",
+                write_sigupd(val, test_data),
+                f"LI(x{val}, {good_tag if mt_mode == MT_TAG7 else good_tag * 0x11:#x})",
+                f"sb x{val}, 0(x{tmp})",
+            ]
+    tag_op_lines += [
+        f"LI(x{tmp}, {0b11 << PMM_LSB:#x})",
+        f"csrc mseccfg, x{tmp}",
+        "csrw CSR_MVITT, x0",
+    ]
+    lines += gated(tag_op_lines, f"defined(SMVATAG_SUPPORTED) && defined(SMMPM_SUPPORTED) && ({NO_M_VITT_RANGE})")
     lines += [
         "csrci mstatus, 0x8    # MIE = 0",
         "#ifdef UDB_SDTRIG_BREAKPOINT_REENTRANCY_USE_TCONTROL",
@@ -4151,6 +4760,10 @@ MTAG_PAGES = {
     "user_untagged": _MtagPage(14, PteFlags(user=True, execute=False), MTAG_DATA),
     # The tags page again, as a user page, for the tag loads of U-mode
     "user_tags": _MtagPage(15, PteFlags(user=True, execute=False), MTAG_TAGS),
+    # A tagged-data page immediately before slot 0 (crossing a 128 KiB / 64 KiB boundary) and a tags page at slot 16
+    # followed by unmapped slot 17, for fault-only-first vector load tag-fault tests (issue #134)
+    "vleff_before": _MtagPage(-1, MTAG_TAGGED_FLAGS, MTAG_DATA),
+    "vleff_tags": _MtagPage(16, PteFlags(execute=False), MTAG_TAGS),
 }
 # The data pages again, behind a level-1 non-leaf PTE with PTE.MTAG, 4 MiB above
 MTAG_NONLEAF_VA = MTAG_PAGE_VA + 0x40_0000
@@ -4192,14 +4805,23 @@ def _mtag_pointer(page: str, offset: int, tag: int, mt_mode: int) -> int:
     return _tag_field(tag, mt_mode) | _mtag_va(page, offset)
 
 
-def _mtag_tag(page: str, offset: int, tag: int, mt_mode: int, regs: tuple[int, int]) -> list[str]:
+def _mtag_tag(
+    page: str, offset: int, tag: int, mt_mode: int, regs: tuple[int, int], other_tag: int | None = None
+) -> list[str]:
     """Set the memory tag of the chunk at offset in page to tag, through the identity mapping of MTAG_TAGS. With 4-bit
-    tags, the other chunk of its tag byte gets it too."""
+    tags, the other chunk of its tag byte gets other_tag if provided, else tag too."""
     addr, val = regs
-    byte = _tag_offset((_mtag_va(page, offset) - MTAG_PAGE_VA) >> 4, mt_mode)
+    chunk = (_mtag_va(page, offset) - MTAG_PAGE_VA) >> 4
+    byte = _tag_offset(chunk, mt_mode)
+    if mt_mode == MT_TAG7:
+        byte_val = tag
+    elif other_tag is None:
+        byte_val = tag * 0x11
+    else:
+        byte_val = ((tag << 4) | other_tag) if (chunk % 2) else ((other_tag << 4) | tag)
     return [
         f"LA(x{addr}, {MTAG_TAGS} + {byte:#x})",
-        f"LI(x{val}, {tag if mt_mode == MT_TAG7 else tag * 0x11:#x})",
+        f"LI(x{val}, {byte_val:#x})",
         f"sb x{val}, 0(x{addr})",
     ]
 
@@ -4309,8 +4931,8 @@ def _s_mtag_tests(test_data: TestData, cg: str, mt_mode: int, code: tuple[int, i
     # above them
     svittu = _extended_vitt(_mtag_va("user_tags") + MTAG_ALIAS_VA - MTAG_PAGE_VA, MTAG_PAGE_VA, mt_mode)
 
-    def tag(page: str, offset: int, value: int) -> list[str]:
-        return _mtag_tag(page, offset, value, mt_mode, (addr, tmp))
+    def tag(page: str, offset: int, value: int, other_tag: int | None = None) -> list[str]:
+        return _mtag_tag(page, offset, value, mt_mode, (addr, tmp), other_tag)
 
     def load(case: str, coverpoint: str, page: str, offset: int, pointer_tag: int) -> list[str]:
         """ptr = a pointer to offset in page with pointer_tag; a load from it into val, which holds RD_CANARY before.
@@ -4392,17 +5014,23 @@ def _s_mtag_tests(test_data: TestData, cg: str, mt_mode: int, code: tuple[int, i
             write_sigupd(val, test_data),
         ]
 
-    def cbo_zero(case: str, coverpoint: str, page: str, offset: int, pointer_tag: int) -> list[str]:
+    def cbo_zero(
+        case: str,
+        coverpoint: str,
+        page: str,
+        offset: int,
+        pointer_tag: int,
+        record_offsets: tuple[int, ...] = (0, 0x38),
+    ) -> list[str]:
         """The cache block at MTAG_CBO_ZERO_OFFSET filled with CBO_ZERO_PATTERN (through the identity mapping), then
-        cbo.zero through a pointer to offset in page with pointer_tag. Record its first and last doublewords."""
+        cbo.zero through a pointer to offset in page with pointer_tag. Record the specified doubleword offsets."""
         return [
             f"LA(x{addr}, {MTAG_DATA} + {MTAG_CBO_ZERO_OFFSET:#x})",
             f"LI(x{tmp}, {CBO_ZERO_PATTERN:#x})",
             *[f"sd x{tmp}, {dword}(x{addr})" for dword in range(0, 64, 8)],
             f"LI(x{ptr}, {_mtag_pointer(page, offset, pointer_tag, mt_mode):#x})",
             *_regular_access(test_data, cg, coverpoint, f"S_{name}_{case}", "+zicboz", [f"cbo.zero (x{ptr})"]),
-            *record(MTAG_CBO_ZERO_OFFSET),
-            *record(MTAG_CBO_ZERO_OFFSET + 0x38),
+            *[line for off in record_offsets for line in record(MTAG_CBO_ZERO_OFFSET + off)],
         ]
 
     tagged, unchecked = "cp_checked_regular_tagged_page", "cp_unchecked_regular_page"
@@ -4413,7 +5041,8 @@ def _s_mtag_tests(test_data: TestData, cg: str, mt_mode: int, code: tuple[int, i
             f"cp_checked_regular_tagged_page, cp_unchecked_regular_page (S, {name})",
             "LR, SC, the AMOs amoadd.d and amoswap.w and cbo.zero of the tagged-data page with a mismatching pointer\n"
             f"tag (cbo.zero also with only the last chunk of its block mismatching): {SW_CHECK_TEXT},\n"
-            "rd and memory unchanged; with the matching one, an LR/SC pair, the AMOs and cbo.zero: performed. With a\n"
+            "rd and failing-chunk memory unchanged (passing chunks of a partial-mismatch cbo.zero may be partially\n"
+            "zeroed before trapping); with the matching one, an LR/SC pair, the AMOs and cbo.zero: performed. With a\n"
             "mismatching one, of the page with PTE.MTAG = 1 and X = 1: not checked. A misaligned amoadd.d with a\n"
             "mismatching pointer tag: its address-misaligned exception comes first, not checked. Record rd and memory",
         ),
@@ -4489,14 +5118,179 @@ def _s_mtag_tests(test_data: TestData, cg: str, mt_mode: int, code: tuple[int, i
                     for offset in range(MTAG_CBO_ZERO_OFFSET, MTAG_CBO_ZERO_OFFSET + 64, 16)
                     for line in tag("tagged", offset, good)
                 ],
-                *cbo_zero("tagged_cbo_zero_mismatch", tagged, "tagged", MTAG_CBO_ZERO_OFFSET + 0x10, bad),
-                *tag("tagged", MTAG_CBO_ZERO_OFFSET + 0x30, bad),
-                *cbo_zero("tagged_cbo_zero_last_chunk_mismatch", tagged, "tagged", MTAG_CBO_ZERO_OFFSET, good),
+                *cbo_zero(
+                    "tagged_cbo_zero_mismatch",
+                    tagged,
+                    "tagged",
+                    MTAG_CBO_ZERO_OFFSET + 0x10,
+                    bad,
+                    record_offsets=(0, 0x10, 0x20, 0x30, 0x38),
+                ),
+                # Preserve chunk 2's good nibble in the shared 4-bit tag byte so ONLY chunk 3 (+0x30) mismatches
+                *tag("tagged", MTAG_CBO_ZERO_OFFSET + 0x30, bad, other_tag=good),
+                # Per issue #132 (Option B), passing chunks (0..2) may have an unspecified subset of bytes zeroed
+                # before trapping; record only the failing chunk (chunk 3: offsets 0x30, 0x38), which must not change.
+                *cbo_zero(
+                    "tagged_cbo_zero_last_chunk_mismatch",
+                    tagged,
+                    "tagged",
+                    MTAG_CBO_ZERO_OFFSET,
+                    good,
+                    record_offsets=(0x30, 0x38),
+                ),
                 *tag("tagged", MTAG_CBO_ZERO_OFFSET + 0x30, good),
                 *cbo_zero("tagged_cbo_zero", tagged, "tagged", MTAG_CBO_ZERO_OFFSET + 0x10, good),
                 *cbo_zero("executable_cbo_zero", unchecked, "executable", MTAG_CBO_ZERO_OFFSET + 0x10, bad),
             ],
             "defined(ZICBOZ_SUPPORTED)",
+        ),
+        # Zicbom and Zicbop on a tagged-data page with a mismatching pointer tag are never checked (issue #136);
+        # point svitts at unmapped slot 7 so any spurious load tag operation would raise a load page fault.
+        *gated(
+            [
+                f"LI(x{tmp}, {_extended_vitt(_mtag_va('tagged_before_unmapped') + 0x1000, MTAG_PAGE_VA, mt_mode):#x})",
+                f"csrw CSR_SVITTS, x{tmp}",
+                f"LI(x{ptr}, {_mtag_pointer('tagged', MTAG_CBO_ZERO_OFFSET, bad, mt_mode):#x})",
+                *gated(
+                    [
+                        *_regular_access(
+                            test_data,
+                            cg,
+                            "cp_unchecked_cmo_tagged_page",
+                            f"S_{name}_tagged_cbo_clean",
+                            "+zicbom",
+                            [f"cbo.clean (x{ptr})"],
+                        ),
+                        *_regular_access(
+                            test_data,
+                            cg,
+                            "cp_unchecked_cmo_tagged_page",
+                            f"S_{name}_tagged_cbo_flush",
+                            "+zicbom",
+                            [f"cbo.flush (x{ptr})"],
+                        ),
+                        *_regular_access(
+                            test_data,
+                            cg,
+                            "cp_unchecked_cmo_tagged_page",
+                            f"S_{name}_tagged_cbo_inval",
+                            "+zicbom",
+                            [f"cbo.inval (x{ptr})"],
+                        ),
+                    ],
+                    "defined(ZICBOM_SUPPORTED)",
+                ),
+                *gated(
+                    [
+                        *_regular_access(
+                            test_data,
+                            cg,
+                            "cp_unchecked_cmo_tagged_page",
+                            f"S_{name}_tagged_prefetch_i",
+                            "+zicbop",
+                            [f"prefetch.i 0(x{ptr})"],
+                        ),
+                        *_regular_access(
+                            test_data,
+                            cg,
+                            "cp_unchecked_cmo_tagged_page",
+                            f"S_{name}_tagged_prefetch_r",
+                            "+zicbop",
+                            [f"prefetch.r 0(x{ptr})"],
+                        ),
+                        *_regular_access(
+                            test_data,
+                            cg,
+                            "cp_unchecked_cmo_tagged_page",
+                            f"S_{name}_tagged_prefetch_w",
+                            "+zicbop",
+                            [f"prefetch.w 0(x{ptr})"],
+                        ),
+                    ],
+                    "defined(ZICBOP_SUPPORTED)",
+                ),
+                f"LI(x{tmp}, {_extended_vitt(_mtag_va('tags'), MTAG_PAGE_VA, mt_mode):#x})",
+                f"csrw CSR_SVITTS, x{tmp}",
+            ],
+            "defined(ZICBOM_SUPPORTED) || defined(ZICBOP_SUPPORTED)",
+        ),
+        # Fault-only-first vector loads (vle64ff.v) under Sv39 (issue #134): load-tag page fault at element 0 traps
+        # with vl unchanged; at element 1 (crossing from vleff_before + 0xFF8 whose tag is at vleff_tags + 0xFFF into
+        # tagged + 0x000 whose tag is in unmapped slot 17) suppresses the trap and trims vl = 1; when element 1 is
+        # masked off (v0 = 1, mu), no tag load occurs for element 1 and vl stays 2.
+        *gated(
+            [
+                f"LI(x{tmp}, MSTATUS_VS)",
+                f"csrs sstatus, x{tmp}",
+                f"LA(x{addr}, {MTAG_TAGS} + 0xFFF)",
+                f"LI(x{tmp}, {good if mt_mode == MT_TAG7 else good * 0x11:#x})",
+                f"sb x{tmp}, 0(x{addr})",
+                f"LI(x{tmp}, {_extended_vitt(_mtag_va('vleff_tags') + 0x1000, MTAG_PAGE_VA, mt_mode):#x})",
+                f"csrw CSR_SVITTS, x{tmp}",
+                ".option push",
+                ".option arch, +v",
+                "vsetivli x0, 2, e64, m1, ta, mu",
+                "vmv.v.i v0, 1",
+                f"LI(x{val}, {RD_CANARY:#x})",
+                f"vmv.v.x v24, x{val}",
+                ".option pop",
+                # Element 0 load-tag page fault -> trap (cause 13), vl unchanged (2), vstart = 0
+                f"LI(x{ptr}, {_mtag_pointer('tagged', 0, good, mt_mode):#x})",
+                *_regular_access(
+                    test_data,
+                    cg,
+                    "cp_vleff_tag_fault",
+                    f"S_{name}_vleff_elem0_tag_pf",
+                    "+v",
+                    [f"vle64ff.v v24, (x{ptr})"],
+                ),
+                f"csrr x{val}, vl",
+                write_sigupd(val, test_data),
+                f"csrr x{val}, vstart",
+                write_sigupd(val, test_data),
+                "csrw vstart, x0",
+                # Element 1 masked off over unmapped tag page -> no trap, vl stays 2, element 1 keeps RD_CANARY
+                ".option push",
+                ".option arch, +v",
+                f"LI(x{val}, {RD_CANARY:#x})",
+                f"vmv.v.x v24, x{val}",
+                ".option pop",
+                f"LI(x{ptr}, {_mtag_pointer('vleff_before', 0xFF8, good, mt_mode):#x})",
+                *_regular_access(
+                    test_data,
+                    cg,
+                    "cp_vleff_tag_fault",
+                    f"S_{name}_vleff_elem1_masked_tag_pf",
+                    "+v",
+                    [f"vle64ff.v v24, (x{ptr}), v0.t"],
+                ),
+                f"csrr x{val}, vl",
+                write_sigupd(val, test_data),
+                *_record_vreg(test_data, val, 24),
+                # Element 1 active over unmapped tag page -> no trap, vl trimmed to 1, vstart = 0, element 0 loaded
+                ".option push",
+                ".option arch, +v",
+                f"LI(x{val}, {RD_CANARY:#x})",
+                f"vmv.v.x v24, x{val}",
+                ".option pop",
+                *_regular_access(
+                    test_data,
+                    cg,
+                    "cp_vleff_tag_fault",
+                    f"S_{name}_vleff_elem1_tag_pf",
+                    "+v",
+                    [f"vle64ff.v v24, (x{ptr})"],
+                ),
+                f"csrr x{val}, vl",
+                write_sigupd(val, test_data),
+                f"csrr x{val}, vstart",
+                write_sigupd(val, test_data),
+                *_record_vreg(test_data, val, 24, 1),
+                # Restore svitts for the rest of _s_mtag_tests
+                f"LI(x{tmp}, {_extended_vitt(_mtag_va('tags'), MTAG_PAGE_VA, mt_mode):#x})",
+                f"csrw CSR_SVITTS, x{tmp}",
+            ],
+            "defined(V_SUPPORTED)",
         ),
     ]
     if mt_mode == MT_TAG4:
@@ -6307,13 +7101,14 @@ def make_zimt_sm(test_data: TestData) -> list[TestChunk]:
     tc.code.extend(_mt_disabled_tests(test_data, cg, "M"))
     chunks.append(test_data.end_test_chunk())
 
-    # menvcfg exists only with U-mode, and medeleg and menvmtagexclude only with S-mode
+    # menvcfg.MT_MODE, medeleg and menvmtagexclude apply only to S/HS-mode (issue #143: menvcfg.MT_MODE may be
+    # read-only zero on an M+U hart without S-mode)
     tc = test_data.begin_test_chunk("Sm_csr")
     tc.code.extend(
         [
             *_mtagexclude_reset_tests(test_data, cg),
             *_mt_mode_warl_tests(test_data, cg, "mseccfg"),
-            *gated(_mt_mode_warl_tests(test_data, cg, "menvcfg"), "defined(U_SUPPORTED)"),
+            *gated(_mt_mode_warl_tests(test_data, cg, "menvcfg"), "defined(S_SUPPORTED)"),
             *_mtagexclude_warl_tests(test_data, cg, "m"),
             *gated(_mtagexclude_warl_tests(test_data, cg, "menv"), MTAGEXCLUDE_GATE["menv"]),
             *gated(_swcheck_deleg_tests(test_data, cg, "medeleg"), "defined(S_SUPPORTED)"),
@@ -6372,6 +7167,95 @@ def make_zimt_s(test_data: TestData) -> list[TestChunk]:
     return chunks
 
 
+def _u_no_s_mt_disabled_tests(test_data: TestData, cg: str) -> list[str]:
+    """On an M+U hart without S-mode (issue #143), memory tagging is unsupported and always disabled (xMT_MODE = 00)
+    in U-mode even when M-mode sets menvcfg.MT_MODE, menvcfg.PMM, mmtagexclude and mvitt:
+    - gentag zeroes rd (Zimop fallback)
+    - addtag copies rs1 to rd unchanged
+    - checktag and settag are Zimop no-ops (no fault, tag memory unchanged)
+    - regular loads and stores are unchecked (no software-check exception or load-tag fault).
+    """
+    ptr, val, tmp, save = test_data.int_regs.get_registers(4)
+    lines = [
+        comment_banner(
+            "cp_u_no_s_mt_disabled",
+            "On an M+U hart without S-mode, write menvcfg.MT_MODE = 10/11, mmtagexclude and mvitt from M-mode:\n"
+            "in U-mode memory tagging stays disabled (gentag -> 0, addtag copies rs1, settag/checktag no-op,\n"
+            "regular ld/sd unchecked)",
+        ),
+    ]
+    for mt_mode in (MT_TAG4, MT_TAG7):
+        name = MT_NAMES[mt_mode]
+        bad_tag = BAD_TAG[mt_mode]
+        # Pointer with a mismatching tag (with Smnpm) or untagged 0 (still mismatches GOOD_TAG in mvitt)
+        set_ptr = [
+            "#ifdef SMNPM_SUPPORTED",
+            *_check_pointer(ptr, tmp, mt_mode, REGULAR_CHUNK, bad_tag),
+            "#else",
+            f"LA(x{ptr}, {CHECK_DATA} + {16 * REGULAR_CHUNK})",
+            "#endif",
+        ]
+        setup_m = [
+            *_write_mask("m", *_only(ENV_TAG["m"]), val),
+            f"LI(x{val}, {mt_mode << MT_MODE_LSB:#x})",
+            *gated([*_set_pmm(tmp, "SMNPM"), f"or x{val}, x{val}, x{tmp}"], "defined(SMNPM_SUPPORTED)"),
+            f"csrs menvcfg, x{val}",
+        ]
+        iteration = [
+            *gated(
+                [
+                    *_via_tsbi(_check_vitt("CSR_MVITT", mt_mode, (save, tmp, val))),
+                    *_check_tags(mt_mode, save, tmp),
+                    *_check_fill(mt_mode, save, tmp),
+                ],
+                "defined(SMVATAG_SUPPORTED)",
+            ),
+            *_via_tsbi(setup_m),
+            *set_ptr,
+            f"LI(x{val}, {RD_CANARY:#x})",
+            test_data.add_testcase(f"U_no_s_{name}_gentag", "cp_u_no_s_mt_disabled", cg),
+            f"gentag x{val}",
+            write_sigupd(val, test_data),
+            f"LI(x{val}, {RD_CANARY:#x})",
+            test_data.add_testcase(f"U_no_s_{name}_addtag", "cp_u_no_s_mt_disabled", cg),
+            f"addtag x{val}, x{ptr}, 5",
+            write_sigupd(val, test_data),
+            test_data.add_testcase(f"U_no_s_{name}_checktag", "cp_u_no_s_mt_disabled", cg),
+            f"checktag x{ptr}, 0",
+            test_data.add_testcase(f"U_no_s_{name}_settag", "cp_u_no_s_mt_disabled", cg),
+            f"settag x{ptr}, 0",
+            f"LI(x{val}, {RD_CANARY:#x})",
+            test_data.add_testcase(f"U_no_s_{name}_ld", "cp_u_no_s_mt_disabled", cg),
+            f"ld x{val}, 0(x{ptr})",
+            write_sigupd(val, test_data),
+            f"LI(x{val}, {0x0123456789ABCDEF if mt_mode == MT_TAG4 else 0x1122334455667788:#x})",
+            test_data.add_testcase(f"U_no_s_{name}_sd", "cp_u_no_s_mt_disabled", cg),
+            f"sd x{val}, 8(x{ptr})",
+            *_record_via_sp(test_data, ptr, 8, val, save),
+            *gated(
+                [
+                    *_check_tags(mt_mode, save, tmp),
+                    f"lbu x{val}, {REGULAR_CHUNK if mt_mode == MT_TAG7 else REGULAR_CHUNK // 2}(x{save})",
+                    write_sigupd(val, test_data),
+                ],
+                "defined(SMVATAG_SUPPORTED)",
+            ),
+            *_via_tsbi(
+                [
+                    f"LI(x{val}, {(0b11 << MT_MODE_LSB) | (0b11 << PMM_LSB):#x})",
+                    f"csrc menvcfg, x{val}",
+                    *_write_mask("m", 0, 0, val),
+                ]
+            ),
+        ]
+        lines += _tag7(iteration) if mt_mode == MT_TAG7 else iteration
+    lines += [
+        *gated(_via_tsbi(["csrw CSR_MVITT, x0"]), "defined(SMVATAG_SUPPORTED)"),
+    ]
+    test_data.int_regs.return_registers([ptr, val, tmp, save])
+    return lines
+
+
 @add_priv_test_generator(
     "Zimt",
     required_extensions=["Zimt", "Zimop", "U"],
@@ -6379,10 +7263,13 @@ def make_zimt_s(test_data: TestData) -> list[TestChunk]:
 )
 def make_zimt_u(test_data: TestData) -> list[TestChunk]:
     """Generate the Zimt tests in U-mode with memory tagging disabled, and the access to the CSRs from U-mode."""
+    _check_sig_reg(test_data)
     cg = "Zimt_U_cg"
     chunks = []
     tc = test_data.begin_test_chunk("U")
     tc.code.extend(_mt_disabled_tests(test_data, cg, "U"))
+    tc.code.extend(gated(_u_no_s_mt_disabled_tests(test_data, cg), "!defined(S_SUPPORTED)"))
+    tc.raw_data += gated([*_tag_table_data(), *_check_data()], "!defined(S_SUPPORTED)")
     chunks.append(test_data.end_test_chunk())
 
     tc = test_data.begin_test_chunk("U_csr")
@@ -6495,15 +7382,30 @@ def make_zimt_h(test_data: TestData) -> list[TestChunk]:
     extra_defines=["#define BOOT_TO_MMODE"],
 )
 def make_zimt_sm_stateen(test_data: TestData) -> list[TestChunk]:
-    """Generate the tests of mstateen0.MT and hstateen0.MT, which gate the S-level and H-level Zimt and Svatag CSRs.
+    """Generate the tests of mstateen0.MT and hstateen0.MT, which gate the S-level and H-level Zimt and Svatag CSRs
+    and non-CSR instructions that implicitly read them (issue #141).
 
-    M-mode writes mstateen0 and hstateen0, and the CSRs are accessed from M, S, U, VS and VU-mode through T-SBI mode
-    changes. The boot code sets both MT bits, which the tests set again at their end.
+    M-mode writes mstateen0 and hstateen0, and the CSRs and instructions are executed from M, S, U, VS and VU-mode
+    through T-SBI mode changes. The boot code sets both MT bits, which the tests set again at their end.
     """
+    _check_sig_reg(test_data)
     cg = "Zimt_Sm_cg"
+    chunks = []
     tc = test_data.begin_test_chunk("Sm_stateen")
     tc.code += [*_stateen_mt_warl_tests(test_data, cg), *_stateen_mt_access_tests(test_data, cg)]
-    return [test_data.end_test_chunk()]
+    chunks.append(test_data.end_test_chunk())
+
+    tc = test_data.begin_test_chunk("Sm_stateen_instr")
+    tc.code += _stateen_mt_instr_tests(test_data, cg)
+    tc.raw_data += [
+        *_tag_table_data(),
+        *_check_data(),
+        *gated(
+            lower_table_data(SV39), "defined(SVATAG_SUPPORTED) && defined(SMNPM_SUPPORTED) && defined(SV39_SUPPORTED)"
+        ),
+    ]
+    chunks.append(test_data.end_test_chunk())
+    return chunks
 
 
 @add_priv_test_generator(
@@ -7053,6 +7955,57 @@ def _fault_tests(
     return lines
 
 
+def _m_mprv_u_no_s_tests(test_data: TestData, cg: str, mt_mode: int) -> list[str]:
+    """On an M+U hart without S-mode (issue #143), M-mode MPRV = 1 with MPP = U has effective privilege U, where
+    memory tagging is disabled (xMT_MODE = 00) even when mseccfg.MT_MODE and menvcfg.MT_MODE are enabled and mvitt is
+    set: ld and sd with a mismatching tag are unchecked and do not trap."""
+    name = MT_NAMES[mt_mode]
+    ptr, val, tmp, mprv, save = test_data.int_regs.get_registers(5)
+    mt_bits = mt_mode << MT_MODE_LSB
+    set_ptr = [
+        "#ifdef SMNPM_SUPPORTED",
+        *_check_pointer(ptr, tmp, mt_mode, REGULAR_CHUNK, BAD_TAG[mt_mode]),
+        "#else",
+        f"LA(x{ptr}, {CHECK_DATA} + {16 * REGULAR_CHUNK})",
+        "#endif",
+    ]
+    lines = [
+        comment_banner(
+            f"cp_mprv_u_no_s_unchecked (M, {name})",
+            f"On an M+U hart without S-mode, M-mode MPRV = 1 with MPP = U and {TAG_BITS[mt_mode]}-bit tags written to\n"
+            "mseccfg.MT_MODE and menvcfg.MT_MODE: ld and sd with a mismatching tag are unchecked (no trap)",
+        ),
+        f"LI(x{val}, {mt_bits:#x})",
+        *gated([*_set_pmm(tmp, "SMNPM"), f"or x{val}, x{val}, x{tmp}"], "defined(SMNPM_SUPPORTED)"),
+        f"csrs menvcfg, x{val}",
+        f"LI(x{tmp}, MSTATUS_MPP)",
+        f"csrc mstatus, x{tmp}",
+        f"LI(x{mprv}, MSTATUS_MPRV)",
+        *set_ptr,
+        f"LI(x{tmp}, {mt_bits:#x})",
+        f"LI(x{val}, {RD_CANARY:#x})",
+        f"csrs mseccfg, x{tmp}",
+        f"csrs mstatus, x{mprv}",
+        test_data.add_testcase(f"M_{name}_mprv_u_no_s_ld", "cp_mprv_u_no_s_unchecked", cg),
+        f"ld x{val}, 0(x{ptr})",
+        f"csrc mstatus, x{mprv}",
+        f"csrc mseccfg, x{tmp}",
+        write_sigupd(val, test_data),
+        f"LI(x{val}, 0xfedcba9876543210)",
+        f"csrs mseccfg, x{tmp}",
+        f"csrs mstatus, x{mprv}",
+        test_data.add_testcase(f"M_{name}_mprv_u_no_s_sd", "cp_mprv_u_no_s_unchecked", cg),
+        f"sd x{val}, 8(x{ptr})",
+        f"csrc mstatus, x{mprv}",
+        f"csrc mseccfg, x{tmp}",
+        *_record_via_sp(test_data, ptr, 8, val, save),
+        f"LI(x{tmp}, {(0b11 << MT_MODE_LSB) | (0b11 << PMM_LSB):#x})",
+        f"csrc menvcfg, x{tmp}",
+    ]
+    test_data.int_regs.return_registers([ptr, val, tmp, mprv, save])
+    return lines
+
+
 @add_priv_test_generator(
     "Zimt",
     required_extensions=["Zimt", "Zimop", "Sm", "Smvatag", "Smmpm"],
@@ -7116,6 +8069,10 @@ def make_zimt_sm_checktag(test_data: TestData) -> list[TestChunk]:
             gated(_m_checked_mprv_regular_tests(test_data, cg, mt_mode), NO_BARE_VITT_RANGE), SM_MPRV_GATE
         )
         iteration += gated(gated(_m_checked_mprv_v_tests(test_data, cg, mt_mode), NO_BARE_VITT_RANGE), SM_MPRV_V_GATE)
+        iteration += gated(
+            _m_mprv_u_no_s_tests(test_data, cg, mt_mode),
+            f"defined(U_SUPPORTED) && !defined(S_SUPPORTED) && ({NO_M_VITT_RANGE})",
+        )
         tc.code += _tag7(iteration) if mt_mode == MT_TAG7 else iteration
     val, tmp = test_data.int_regs.get_registers(2)
     tc.code += [

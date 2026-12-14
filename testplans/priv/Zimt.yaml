@@ -83,10 +83,18 @@ coverpoints:
   - name: cp_mt_mode_warl
     goal: MT_MODE is WARL, 01 is reserved, and 11 shows 7-bit tag support
     description: |-
-      Write each MT_MODE encoding over 00, 10 and, with 7-bit tags, 11, with one csrw that keeps the other bits, then record MT_MODE (bits 35:34): mseccfg and menvcfg (with U-mode) in M-mode (Zimt_Sm), senvcfg in S-mode (Zimt_S), henvcfg in HS-mode (Zimt_H).
+      Write each MT_MODE encoding over 00, 10 and, with 7-bit tags, 11, with one csrw that keeps the other bits, then record MT_MODE (bits 35:34): mseccfg and menvcfg (with S-mode; on an M+U hart without S-mode, menvcfg.MT_MODE may be read-only zero) in M-mode (Zimt_Sm), senvcfg in S-mode (Zimt_S), henvcfg in HS-mode (Zimt_H).
       After writing the reserved 01, or 11 without 7-bit tags, whose legalization is implementation-defined, record whether MT_MODE holds a legal value instead: not 01, and without 7-bit tags not 11 either.
     expectation: MT_MODE reads the value written. After 01, and after 11 without 7-bit tags, 1.
-    bins: M 2 CSRs x 3 x 4, S 3 x 4, HS 3 x 4 (2 x 4 instead of 3 x 4 without 7-bit tags)
+    bins: M 2 CSRs (1 without S) x 3 x 4, S 3 x 4, HS 3 x 4 (2 x 4 instead of 3 x 4 without 7-bit tags)
+  - name: |-
+      cp_u_no_s_mt_disabled
+      cp_mprv_u_no_s_unchecked
+    goal: On an M+U hart without S-mode, memory tagging is unsupported and always disabled (xMT_MODE = 00) in U-mode
+    description: |-
+      When U-mode is implemented without S-mode (Zimt_U and Zimt_Sm_checktag): M-mode writes menvcfg.MT_MODE (10 and 11), mmtagexclude and (with Smvatag) mvitt, and (with Smnpm) menvcfg.PMM. In U-mode, execute gentag, addtag, checktag, settag, ld and sd through a pointer with a mismatching tag (cp_u_no_s_mt_disabled). In M-mode with mstatus.MPRV = 1, MPP = U, and mseccfg.MT_MODE and menvcfg.MT_MODE set, execute ld and sd through a pointer with a mismatching tag (cp_mprv_u_no_s_unchecked).
+    expectation: No exception in either case; gentag writes 0, addtag copies rs1 unchanged, settag and checktag are no-ops (tag memory unchanged), and ld/sd are unchecked.
+    bins: U 6 instructions (cp_u_no_s_mt_disabled); M 2 widths x (ld, sd) (cp_mprv_u_no_s_unchecked; 1 width without 7-bit tags)
   - name: cp_vumt_mode_warl
     goal: hstatus.VUMT_MODE is WARL like MT_MODE
     description: In HS-mode, write each VUMT_MODE (hstatus bits 51:50) encoding over 00, 10 and, with 7-bit tags, 11, with one csrw that keeps the other bits, then record it as for MT_MODE.
@@ -165,6 +173,48 @@ coverpoints:
       An access that traps leaves the register and the CSR unchanged; a write that is performed reaches the CSR it names, or vsvitts and vsvittu for svitts and svittu in VS-mode, as the values read back show.
       The set and clear forms (csrrs and csrrc with rs1 = 0x100, csrrwi 4, csrrsi 2, csrrci 4) of the accesses to senvmtagexclude0 and henvmtagexclude0 after the csrrw raise the same exceptions (cp_stateen_mt_forms), and leave 2 in the CSR when performed.
     bins: 2 (read, write) x 8 CSRs (4 without H or without Svatag, 2 without both) for each mode and state that the crosses name; M-level 2 x 5 CSRs (4 without Smvatag) x 2 (mstateen0.MT); forms 5 x 2 CSRs (1 without H) x 5 modes (3 without H) x 3 states (2 without H)
+  - name: |-
+      cp_stateen_mt_disabled_instr
+      cp_stateen_mt_gentag_s_off
+      cp_stateen_mt_gentag_u_off
+      cp_stateen_mt_gentag_u_on
+      cp_stateen_mt_gentag_vs_off
+      cp_stateen_mt_gentag_vs_on
+      cp_stateen_mt_gentag_vu_off
+      cp_stateen_mt_gentag_vu_hoff
+      cp_stateen_mt_gentag_vu_on
+      cp_stateen_mt_addtag
+      cp_stateen_mt_tagop_s_off
+      cp_stateen_mt_tagop_s_on
+      cp_stateen_mt_tagop_s_sp
+      cp_stateen_mt_tagop_u_off
+      cp_stateen_mt_tagop_u_on
+      cp_stateen_mt_tagop_u_sp
+      cp_stateen_mt_tagop_v_off
+      cp_stateen_mt_tagop_v_hoff
+      cp_stateen_mt_tagop_v_on
+      cp_stateen_mt_tagop_v_sp
+      cp_stateen_mt_hlsv_hs_off
+      cp_stateen_mt_hlsv_hs_on
+      cp_stateen_mt_hlsv_hs_mismatch
+      cp_stateen_mt_hlsv_unchecked
+      cp_stateen_mt_hlsv_hu_off
+      cp_stateen_mt_hlsv_hu_on
+      cp_stateen_mt_hlsv_hu_mismatch
+      cp_stateen_mt_mprv
+      cp_stateen_mt_paged
+    goal: mstateen0.MT and hstateen0.MT also gate non-CSR instructions that implicitly read blocked Zimt/Svatag CSRs, without leaking blocked VITT CSRs through VITT-range checks
+    description: |-
+      In Zimt_Sm_stateen_instr across states {m0_h1, m0_h0, m1_h0, m1_h1} in S, U, VS and VU modes (and HS/HU for HLV/HSV, M-mode for MPRV):
+      - With xMT_MODE = 00 and mstateen0.MT = 0 (and hstateen0.MT = 0), execute gentag, addtag, checktag, settag, ld and sd (cp_stateen_mt_disabled_instr).
+      - With xMT_MODE = 10, execute gentag and addtag in each mode; with Svatag and PMM, also execute checktag, settag, sp-relative ld/sd (with tagged sp) and checked non-sp ld/sd (using a mismatching tag when blocked so stateen traps take priority over software check), plus HS/HU hlv.d, hsv.d (including mismatching hlv.d under m1_h0 to confirm tag checking stays active), hlv.d with hstatus.MTAG_I = 1 and hlvx.wu, and M-mode MPRV = 1 (MPP = S) ld/sd with mstateen0.MT = 0.
+      - In S-mode with Sv39 and svitts placing S-mode's VITT range at an untagged page (while a tagged-data page lies before it with a non-canonical tag address): execute ld on both pages with mstateen0.MT = 0, then on the untagged page with mstateen0.MT = 1 (cp_stateen_mt_paged).
+    expectation: |-
+      With xMT_MODE = 00, addtag, sp-relative ld/sd, hlvx.wu, HLV with hstatus.MTAG_I = 1, and M-mode MPRV = 1: never gated by stateen (M-mode MPRV raises software check on mismatch).
+      gentag: ungated in S (reads M-level menvmtagexclude) and in VS when mstateen0.MT = 1 (reads HS-level henvmtagexclude); illegal (2) in U/VS/VU when mstateen0.MT = 0; virtual (22) in VU when mstateen0.MT = 1, hstateen0.MT = 0.
+      checktag, settag, checked ld/sd, and HS/HU HLV/HSV: illegal (2) below M when mstateen0.MT = 0; virtual (22) in VS/VU when mstateen0.MT = 1, hstateen0.MT = 0; allowed in HS/HU (V = 0) when mstateen0.MT = 1, hstateen0.MT = 0 (with mismatching hlv.d raising software check). Trapping settag/sd leaves tags and memory unchanged.
+      Sv39 with mstateen0.MT = 0: untagged page in blocked VITT range succeeds (Sail and core_tile policy: unchecked accesses do not consult a stateen-blocked VITT CSR, avoiding a VITT-range side channel); tagged-data page raises illegal (2) rather than tag load page fault; with mstateen0.MT = 1, untagged page in VITT range raises load access fault (5).
+    bins: 4 modes (2 without H) x 6 disabled ops; gentag/addtag/tagop/sp/hlsv (incl. m1_h0 mismatch) across modes and MT states; M-mode MPRV 2 (ld, sd) x 2 outcomes; Sv39 paged 3 cases
   - heading: Software-check exception (cause 18)
   - name: cp_swcheck_deleg
     goal: A software-check exception can be delegated
@@ -398,7 +448,7 @@ coverpoints:
     goal: With first-stage paging, LR/SC, AMOs and cbo.zero of a tagged-data page are tag checked, and those of a page with PTE.MTAG and X = 1 are not
     description: |-
       In S-mode with Sv39 and menvcfg.MT_MODE set (Zimt_S_checktag), on a chunk of the PTE.MTAG test pages: lr.d, sc.d (without a reservation), amoadd.d and amoswap.w of the tagged-data page with a mismatching pointer tag, then an LR/SC pair and the AMOs with the matching one; and an LR/SC pair and the AMOs of the page with PTE.MTAG = 1 and X = 1 with a mismatching one. On a cache block of those pages, filled with a pattern before each (Zicboz): cbo.zero of the tagged-data page with a mismatching pointer tag, with only the last chunk of the block mismatching (through a pointer into its first chunk with the matching tag) and with the matching one, and of the page with PTE.MTAG = 1 and X = 1 with a mismatching one. Record rd and memory. Each with 4-bit and 7-bit tags.
-    expectation: In the tagged-data page, a software-check exception (cause 18, stval = 4) with a mismatching tag, rd and memory unchanged, and the access with the matching one (cbo.zero zeroes its block). In the other page, performed with no exception.
+    expectation: In the tagged-data page, a software-check exception (cause 18, stval = 4) with a mismatching tag, rd and failing-chunk memory unchanged (passing chunks of a partial-mismatch cbo.zero may be partially zeroed before trapping), and the access with the matching one (cbo.zero zeroes its block). In the other page, performed with no exception.
     bins: 2 widths x 5 kinds x 2 outcomes (cp_checked_regular_tagged_page); 2 widths x 5 kinds (cp_unchecked_regular_page); fewer without the extensions; 1 width without 7-bit tags
   - name: cp_checked_regular_misaligned
     goal: The tag check of a misaligned LR/SC or AMO comes before its address-misaligned exception with Bare translation, and after it with first-stage paging
@@ -521,12 +571,20 @@ coverpoints:
       In M-mode with mstatus.MPRV = 1 and MPP = U, senvcfg.MT_MODE, senvcfg.PMM and svittu set and Sv39 translation (Zimt_S_checktag, with standard M-mode: STANDARD_SM_SUPPORTED; needs U and Ssnpm): a load of a user tagged-data page with a mismatching pointer tag and with the matching one, and of a user page without PTE.MTAG with a mismatching one. The same with MPV = 1, vsvittu and two-stage translation, of VS-stage user pages (Zimt_H_checktag, with standard M-mode; needs Sv39). Record rd. svittu and vsvittu put the tags in an alias of the tag page above the data pages, so that the VITT range of U-mode and VU-mode, which starts there, does not hold them. Each with 4-bit and 7-bit tags.
     expectation: The load of the user tagged-data page with a mismatching tag raises a software-check exception (cause 18, mtval = 4, GVA = 0), which M-mode takes, rd unchanged; the others are performed.
     bins: 2 widths x 3 (cp_checked_mprv_u_page); 2 widths x 3 (cp_checked_mprv_vu_page); 1 width without 7-bit tags
-  - name: cp_unchecked_access
-    goal: Prefetches, cbo.clean and cbo.flush are not tag checked, and HLV and HSV not with the memory tagging of M-mode
+  - name: |-
+      cp_unchecked_access
+      cp_unchecked_cmo_tagged_page
+    goal: Zicbop prefetches (prefetch.i/r/w) and Zicbom operations (cbo.clean/flush/inval) are never tag checked, and HLV/HSV are not checked with M-mode's memory tagging
     description: |-
-      With memory tagging enabled and a pointer tag that does not match: prefetch.r and prefetch.w (Zicbop), which are hints that perform no memory access, through a pointer with a mismatching tag, in M-mode, U-mode, S-mode (Bare), VS-mode and VU-mode; in M-mode also cbo.clean and cbo.flush (Zicbom), which perform cache-block operations and no load or store, and hsv.d and hlv.d (H) with hstatus.SPVP = 0 through a pointer without a tag, whose chunk has a tag (HLV and HSV are checked with the memory tagging of their guest mode, here VU-mode's, senvcfg.MT_MODE = 00, not M-mode's). Record the doubleword that hlv.d loads and memory. Each with 4-bit and 7-bit tags.
+      With memory tagging enabled and a mismatching pointer tag (BAD_TAG): prefetch.i, prefetch.r, prefetch.w (Zicbop) and cbo.clean, cbo.flush, cbo.inval (Zicbom; cbo.flush cleans the block before cbo.inval) in M-mode, U-mode, S-mode (Bare, and Sv39 tagged-data page with svitts pointing to an unmapped tag page so any spurious load tag would page-fault, cp_unchecked_cmo_tagged_page), VS-mode and VU-mode; in M-mode also hsv.d and hlv.d (H) with hstatus.SPVP = 0 through a pointer without a tag, whose chunk has a tag (HLV and HSV are checked with the memory tagging of their guest mode, here VU-mode's, senvcfg.MT_MODE = 00, not M-mode's). Record the doubleword that hlv.d loads and memory. Each with 4-bit and 7-bit tags.
     expectation: No exception; all performed.
-    bins: M 2 widths x up to 6 kinds; U, S, VS, VU x 2 widths x (prefetch.r, prefetch.w) (fewer without the extensions; 1 width without 7-bit tags)
+    bins: M 2 widths x up to 8 kinds; U, S (Bare and Sv39 tagged-data page), VS, VU x 2 widths x up to 6 kinds (fewer without the extensions; 1 width without 7-bit tags)
+  - name: cp_vleff_tag_fault
+    goal: Fault-only-first vector loads (vle64ff.v) trap on element 0 load-tag faults (vl unchanged), suppress traps while trimming vl = i on active element i > 0 load-tag faults, and ignore masked-off elements
+    description: |-
+      In S-mode with Sv39 (Zimt_S_checktag; needs V), map two contiguous tagged-data pages crossing a 128 KiB / 64 KiB boundary (vleff_before and tagged) and set svitts so element 0 at vleff_before + 0xFF8 has its matching tag in the last byte of mapped vleff_tags while element 1 at tagged + 0x000 has its tag in the adjacent unmapped page. Execute vle64ff.v (vl = 2) at tagged + 0x000 (element 0 load-tag page fault), masked at vleff_before + 0xFF8 with element 1 masked off (v0 = 1, mu), then unmasked at vleff_before + 0xFF8 (element 1 load-tag page fault). Record vl, vstart and vd. Each with 4-bit and 7-bit tags.
+    expectation: Element 0 load-tag fault raises load page fault (cause 13, stval = mc_tag_va) with vl = 2 and vstart = 0 unmodified; masked-off element 1 raises no trap with vl = 2 and element 1 undisturbed; active element 1 load-tag fault raises no trap, loads element 0, keeps vstart = 0 and trims vl to 1.
+    bins: 2 widths x 3 (element 0 fault, element 1 trimmed, element 1 masked); 1 width without 7-bit tags
   - name: cp_checked_regular
     goal: The regular accesses besides loads and stores, LR/SC, AMOs, cbo.zero and vector loads and stores, are tag checked
     description: |-
@@ -536,8 +594,8 @@ coverpoints:
   - name: cp_checked_regular_mprv
     goal: LR/SC, AMOs, cbo.zero and vector loads and stores with MPRV are checked with the memory tagging of the effective privilege mode, element by element for the vector ones
     description: |-
-      In M-mode with mstatus.MPRV = 1 and MPP = S, S-mode's menvcfg.MT_MODE and svitts, and mseccfg.MT_MODE = 00 (Zimt_Sm_checktag; needs S, Smnpm and Svatag): lr.d, sc.d (without a reservation), amoadd.d, amoswap.w and cbo.zero (Zicboz, after a pattern is written to its block) with a mismatching pointer tag, then an LR/SC pair, the AMOs and cbo.zero with the matching one, and cbo.zero whose block mismatches only in its last chunk, through a pointer with the matching tag into its first chunk. (V) vle64.v, vse64.v and vle64ff.v of two 64-bit elements with a mismatching pointer tag, then with the matching one; with the tag of the chunk of element 1 mismatching, vsse64.v with stride 16 and vle64ff.v from 8 bytes before that chunk, and masked vle64.v and vse64.v from 8 bytes before it, masked vlse64.v and vsse64.v with stride 16, and masked vluxei64.v and vsuxei64.v with indices 0 and 16, with element 1 masked off and (except vsse64.v) active, and vlse64.v, vluxei64.v and vsuxei64.v unmasked. Record rd, memory after each store (a pattern is written before), both elements of vd after each load that does not trap (a canary before, with mu; the trimmed vle64ff.v, element 0 only), vstart and vl. Each with 4-bit and 7-bit tags.
-    expectation: With a mismatching tag, a software-check exception (cause 18, mtval = 4, GVA = 0), which M-mode takes, rd and memory unchanged, at element 0 for the vector ones (vl unchanged); cbo.zero mismatching only in its last chunk raises it too, no byte zeroed. With the matching one, performed. vsse64.v stores element 0 and raises the exception at element 1 (vstart = 1), whose doubleword keeps the pattern; vle64ff.v raises none, loads element 0 and trims vl to 1. A masked-off element 1 is not checked (no exception, element 0 performed, element 1 undisturbed); an active one raises the exception at element 1 (vstart = 1), after element 0 (if active).
+      In M-mode with mstatus.MPRV = 1 and MPP = S, S-mode's menvcfg.MT_MODE and svitts, and mseccfg.MT_MODE = 00 (Zimt_Sm_checktag; needs S, Smnpm and Svatag): lr.d, sc.d (without a reservation), amoadd.d, amoswap.w and cbo.zero (Zicboz, after a pattern is written to its block) with a mismatching pointer tag, then an LR/SC pair, the AMOs and cbo.zero with the matching one, cbo.zero whose block mismatches only in its last chunk (through a pointer into its first chunk with the matching tag), and cbo.zero whose block mismatches only in its first chunk (through a pointer into its last chunk with the matching tag). (V) vle64.v, vse64.v and vle64ff.v of two 64-bit elements with a mismatching pointer tag, then with the matching one; with the tag of the chunk of element 1 mismatching, vsse64.v with stride 16 and vle64ff.v from 8 bytes before that chunk, and masked vle64.v and vse64.v from 8 bytes before it, masked vlse64.v and vsse64.v with stride 16, and masked vluxei64.v and vsuxei64.v with indices 0 and 16, with element 1 masked off and (except vsse64.v) active, and vlse64.v, vluxei64.v and vsuxei64.v unmasked. Record rd, memory after each store (for partial-mismatch cbo.zero, only the failing chunk, as passing chunks may be partially zeroed before trapping), both elements of vd after each load that does not trap (a canary before, with mu; the trimmed vle64ff.v, element 0 only), vstart and vl. Each with 4-bit and 7-bit tags.
+    expectation: With a mismatching tag, a software-check exception (cause 18, mtval = 4, GVA = 0), which M-mode takes, rd and memory unchanged, at element 0 for the vector ones (vl unchanged); cbo.zero mismatching in any chunk raises it too, leaving bytes in any failing chunk unmodified (while an unspecified, potentially empty subset of bytes in passing chunks may be zeroed before trapping). With the matching one, performed. vsse64.v stores element 0 and raises the exception at element 1 (vstart = 1), whose doubleword keeps the pattern; vle64ff.v raises none, loads element 0 and trims vl to 1. A masked-off element 1 is not checked (no exception, element 0 performed, element 1 undisturbed); an active one raises the exception at element 1 (vstart = 1), after element 0 (if active).
     bins: 2 widths x up to 14 kinds x 2 outcomes; 1 width without 7-bit tags
   - name: cp_trigger_before_check
     goal: A load or store address breakpoint (Sdtrig) that fires before the access has priority over the tag check of the access
@@ -550,11 +608,17 @@ coverpoints:
     description: As cp_trigger_before_check, amoadd.d with a mismatching pointer tag under a store trigger and under a load trigger on its address. Record rd and memory. Each with 4-bit and 7-bit tags.
     expectation: A breakpoint exception with either trigger, not the software-check exception; rd and memory unchanged.
     bins: 2 (load trigger, store trigger)
-  - name: cp_trigger_tag_load
-    goal: The tag loads of an implicit tag check are not matched by triggers
-    description: As cp_trigger_before_check, with a load trigger on the tag byte of the chunk of the access (svitts + (address >> 5) with 4-bit tags, + (address >> 4) with 8-bit tags), ld, sd and amoadd.d with the matching pointer tag and with a mismatching one, and with the matching one an LR/SC pair (a constrained sequence; the sc rewrites the value loaded, and whether it succeeds is not recorded), vse64.v and cbo.zero (its block filled with a pattern before). Record rd and memory. Each with 4-bit and 7-bit tags.
-    expectation: With the matching tag, performed, no exception; with a mismatching one, a software-check exception (cause 18, mtval = 4), not a breakpoint exception.
-    bins: ld 2 (matching, mismatching), sd 2, amoadd.d 2, lr.d 1, sc.d 1, vse64.v 1, cbo.zero 1
+  - name: |-
+      cp_trigger_tag_load
+      cp_trigger_tag_store_no_match
+      cp_trigger_unchecked_tag
+      cp_trigger_tag_load_vleff_elem1
+      cp_trigger_tag_ops
+    goal: Checked regular load/store load tag operations match Sdtrig load triggers at mc_tag_va (not store triggers, not unchecked accesses), while checktag and settag never match load or store triggers
+    description: |-
+      As cp_trigger_before_check, with a load address trigger on mc_tag_va (svitts + (address >> 5) with 4-bit tags, + (address >> 4) with 8-bit tags): ld, sd and amoadd.d with matching and mismatching pointer tags, lr.d, sc.d (in a constrained LR/SC sequence after an unchecked sp-based lr.d to the same address), vle64.v, vse64.v and cbo.zero (cp_trigger_tag_load); fault-only-first vle64ff.v with a load trigger on element 1's distinct mc_tag_va (cp_trigger_tag_load_vleff_elem1). With a store trigger on mc_tag_va: matching ld and sd (cp_trigger_tag_store_no_match). With a load trigger on mc_tag_va: unchecked ld with mstatus.MTAG_I = 1 and sp-relative ld (cp_trigger_unchecked_tag). With Smvatag and Smmpm in M-mode (MPRV = 0, mseccfg.MT_MODE and mvitt): checktag and settag under load and store address triggers on both the chunk VA and mc_tag_va (cp_trigger_tag_ops). Record rd, memory, tag byte, vl and vstart. Each with 4-bit and 7-bit tags.
+    expectation: Checked accesses under a load trigger on mc_tag_va raise a breakpoint exception (cause 3, mtval = mc_tag_va, or 0 without REPORT_VA_IN_MTVAL_ON_BREAKPOINT) before the tag check, rd/vd/memory unchanged for element-0 / scalar accesses (vle64ff.v element 1 loads element 0 and traps with vstart = 1 and vl = 2 unmodified). Store triggers on mc_tag_va, unchecked accesses, and checktag/settag under any load or store trigger raise no exception (settag updates the tag byte).
+    bins: cp_trigger_tag_load up to 8 kinds; cp_trigger_tag_store_no_match 2 (ld, sd); cp_trigger_unchecked_tag 2 (mtag_i, sp); cp_trigger_tag_load_vleff_elem1 1; cp_trigger_tag_ops 8 ({checktag, settag} x {load, store} x {va, mc_tag_va})
   - name: cp_checktag_sp
     goal: checktag with sp as rs1 is tag checked, unlike the loads and stores with sp as the base register
     description: checktag with sp as rs1 holding a pointer with the matching tag, then (except in M-mode and S-mode) with a mismatching one, in M-mode, U-mode, S-mode (Bare), VS-mode and VU-mode with memory tagging enabled. Each with 4-bit and 7-bit tags.

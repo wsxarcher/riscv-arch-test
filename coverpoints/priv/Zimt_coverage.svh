@@ -206,27 +206,29 @@ function automatic logic [2:0] zimt_sp_compressed(ins_t ins);
     return 3'd0;
 endfunction
 
-// The accesses that implicit tag checks do not cover (cp_unchecked_access): 1 prefetch.r, 2 prefetch.w, 3 cbo.clean,
-// 4 cbo.flush, 5 hlv.d, 6 hsv.d; 0 for any other instruction
-function automatic logic [2:0] zimt_unchecked_access(ins_t ins);
+// The accesses that implicit tag checks do not cover (cp_unchecked_access; issue #136): 1 prefetch.r, 2 prefetch.w,
+// 3 cbo.clean, 4 cbo.flush, 5 hlv.d, 6 hsv.d, 7 cbo.inval, 8 prefetch.i; 0 for any other instruction
+function automatic logic [3:0] zimt_unchecked_access(ins_t ins);
     logic [31:0] insn = ins.current.insn;
-    if (insn ==? PREFETCH_R) return 3'd1;
-    if (insn ==? PREFETCH_W) return 3'd2;
-    if (insn ==? CBO_CLEAN)  return 3'd3;
-    if (insn ==? CBO_FLUSH)  return 3'd4;
-    if (insn ==? HLV_D)      return 3'd5;
-    if (insn ==? HSV_D)      return 3'd6;
-    return 3'd0;
+    if (insn ==? PREFETCH_R) return 4'd1;
+    if (insn ==? PREFETCH_W) return 4'd2;
+    if (insn ==? CBO_CLEAN)  return 4'd3;
+    if (insn ==? CBO_FLUSH)  return 4'd4;
+    if (insn ==? HLV_D)      return 4'd5;
+    if (insn ==? HSV_D)      return 4'd6;
+    if (insn ==? CBO_INVAL)  return 4'd7;
+    if (insn ==? PREFETCH_I) return 4'd8;
+    return 4'd0;
 endfunction
 
 // The tests of the accesses that implicit tag checks do not cover need at least one of their extensions: prefetches
-// (Zicbop) in all modes, and also cbo.clean and cbo.flush (Zicbom) or H in M-mode
+// (Zicbop) or cbo.clean/flush/inval (Zicbom) in all modes, and also H in M-mode
 `ifdef ZICBOP_SUPPORTED
+    `define ZIMT_UNCHECKED_ACCESS
+`elsif ZICBOM_SUPPORTED
     `define ZIMT_UNCHECKED_ACCESS
 `endif
 `ifdef ZIMT_UNCHECKED_ACCESS
-    `define ZIMT_UNCHECKED_ACCESS_M
-`elsif ZICBOM_SUPPORTED
     `define ZIMT_UNCHECKED_ACCESS_M
 `elsif H_SUPPORTED
     `define ZIMT_UNCHECKED_ACCESS_M
@@ -793,6 +795,13 @@ function automatic logic [3:0] zimt_trigger_kind(ins_t ins);
     return 4'd0;
 endfunction
 
+// Whether tdata1 encodes an M-mode mcontrol6 address-equal breakpoint trigger (type=6, select=0, size=0, action=0,
+// chain=0, match=0, m=1)
+function automatic bit zimt_is_mcontrol6_addr(logic [XLEN-1:0] tdata1);
+    return (tdata1[XLEN-1:XLEN-4] == 4'd6) && !tdata1[21] && (tdata1[18:16] == 3'd0) && (tdata1[15:12] == 4'd0) &&
+           !tdata1[11] && (tdata1[10:7] == 4'd0) && tdata1[6];
+endfunction
+
 function automatic logic [7:0] zimt_trigger(ins_t ins);
     logic [3:0]      kind = zimt_trigger_kind(ins);
     logic [31:0]     insn = ins.current.insn;
@@ -802,7 +811,7 @@ function automatic logic [7:0] zimt_trigger(ins_t ins);
     logic [7:0]      exc;
     if ((kind == 4'd0) || (ins.prev.mode != 2'b11) || (zimt_mprv_mpp(ins) != 4'b1001)) return 8'h00;
     tdata1 = get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, CSR_TDATA1);
-    if ((tdata1[XLEN-1:XLEN-4] != 4'd6) || !tdata1[6] || (tdata1[15:12] != 4'd0) || (tdata1[1:0] == 2'b00))
+    if (!zimt_is_mcontrol6_addr(tdata1) || (tdata1[1:0] == 2'b00))
         return 8'h00;
     menvcfg = get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, CSR_MENVCFG);
     mt      = menvcfg[35:34];
@@ -819,14 +828,14 @@ function automatic logic [7:0] zimt_trigger(ins_t ins);
     else if (64'(tdata2) == tag_va) where = 2'd2;
     else                            return 8'h00;
     exc = zimt_exception(ins);
-    if (exc == 8'h00)                                         outcome = 2'd0;
+    if (exc == 8'h00)                                                                  outcome = 2'd0;
 `ifdef UDB_REPORT_VA_IN_MTVAL_ON_BREAKPOINT
-    else if ((exc == 8'h43) && (zimt_trap_tval(ins) == addr)) outcome = 2'd1;
+    else if ((exc == 8'h43) && (zimt_trap_tval(ins) == ((where == 2'd2) ? tag_va : addr))) outcome = 2'd1;
 `else
-    else if ((exc == 8'h43) && (zimt_trap_tval(ins) == 64'd0)) outcome = 2'd1;
+    else if ((exc == 8'h43) && (zimt_trap_tval(ins) == 64'd0))                         outcome = 2'd1;
 `endif
-    else if (exc == 8'h52)                                    outcome = 2'd2;
-    else                                                      outcome = 2'd3;
+    else if (exc == 8'h52)                                                             outcome = 2'd2;
+    else                                                                               outcome = 2'd3;
     return {kind, where, outcome};
 endfunction
 
@@ -834,6 +843,162 @@ endfunction
 function automatic logic [1:0] zimt_trigger_xsl(ins_t ins);
     if (zimt_trigger(ins) == 8'h00) return 2'd0;
     return 2'(get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, CSR_TDATA1));
+endfunction
+
+// Unchecked loads under a load address trigger on mc_tag_va (issue #142): 1 ld with mstatus.MTAG_I = 1, 2 ld with sp
+// as rs1; both perform no load tag and raise no exception
+function automatic logic [1:0] zimt_trigger_unchecked(ins_t ins);
+    logic [31:0]     insn = ins.current.insn;
+    logic [XLEN-1:0] tdata1, tdata2, menvcfg;
+    logic [63:0]     addr, tag_va;
+    logic [1:0]      mt;
+    if ((insn !=? LD) || (ins.prev.mode != 2'b11) || (zimt_mprv_mpp(ins) != 4'b1001)) return 2'd0;
+    if (zimt_exception(ins) != 8'h00) return 2'd0;
+    tdata1 = get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, CSR_TDATA1);
+    if (!zimt_is_mcontrol6_addr(tdata1) || (tdata1[1:0] != 2'b01))
+        return 2'd0;
+    menvcfg = get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, CSR_MENVCFG);
+    mt      = menvcfg[35:34];
+    if (!mt[1]) return 2'd0;
+    addr   = zimt_vitt_masked(ins, ins.current.rs1_val + {{52{insn[31]}}, insn[31:20]});
+    tag_va = 64'(get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, 12'h5C2)) + (mt[0] ? (addr >> 4) : (addr >> 5));
+    tdata2 = get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, CSR_TDATA2);
+    if (64'(tdata2) != tag_va) return 2'd0;
+    if (insn[19:15] == 5'd2) return 2'd2;
+    if (zimt_mstatus_mtag_i(ins)) return 2'd1;
+    return 2'd0;
+endfunction
+
+// Fault-only-first vle64ff.v with a load trigger on element 1's tag byte (tag_va + 1, distinct from element 0's):
+// takes breakpoint (cause 3, mtval = tag_va + 1) with vstart = 1 and vl = 2 unmodified
+function automatic bit zimt_trigger_vleff_elem1(ins_t ins);
+    logic [31:0]     insn = ins.current.insn;
+    logic [XLEN-1:0] tdata1, tdata2, menvcfg;
+    logic [63:0]     addr, tag_va1;
+    logic [1:0]      mt;
+    if ((insn !=? VLE64FF_V) || (insn[31:29] != 3'd0) || (ins.prev.mode != 2'b11) || (zimt_mprv_mpp(ins) != 4'b1001))
+        return 1'b0;
+    tdata1 = get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, CSR_TDATA1);
+    if (!zimt_is_mcontrol6_addr(tdata1) || (tdata1[1:0] != 2'b01))
+        return 1'b0;
+    menvcfg = get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, CSR_MENVCFG);
+    mt      = menvcfg[35:34];
+    if (!mt[1]) return 1'b0;
+    addr    = zimt_vitt_masked(ins, ins.current.rs1_val);
+    tag_va1 = 64'(get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, 12'h5C2)) +
+              (mt[0] ? ((addr + 64'd8) >> 4) : ((addr + 64'd8) >> 5));
+    tdata2  = get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, CSR_TDATA2);
+    if (64'(tdata2) != tag_va1) return 1'b0;
+    if (zimt_exception(ins) != 8'h43) return 1'b0;
+`ifdef UDB_REPORT_VA_IN_MTVAL_ON_BREAKPOINT
+    if (zimt_trap_tval(ins) != tag_va1) return 1'b0;
+`else
+    if (zimt_trap_tval(ins) != 64'd0) return 1'b0;
+`endif
+    return (get_csr_val(ins.hart, ins.issue, `SAMPLE_AFTER, CSR_VSTART) == 'd1) &&
+           (get_csr_val(ins.hart, ins.issue, `SAMPLE_AFTER, CSR_VL) == 'd2);
+endfunction
+
+// checktag (kind 1) and settag (kind 2) in M-mode (MPRV = 0) with mseccfg.MT_MODE enabled under an M-mode mcontrol6
+// load (1) or store (2) address trigger on the chunk VA (where 1) or mc_tag_va (where 2) (issue #142 Q2: Option A):
+// never match load or store triggers (no exception). Returns {kind, xsl, where}, or 0 otherwise.
+function automatic logic [5:0] zimt_trigger_tag_op(ins_t ins);
+    logic [1:0]      kind, mt, pmm, xsl, where;
+    logic [XLEN-1:0] mseccfg, tdata1, tdata2;
+    logic [63:0]     addr, tag_va;
+    if ((ins.prev.mode != 2'b11) || get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, CSR_MSTATUS)[17]) return 6'd0;
+    if (zimt_is_checktag(ins))    kind = 2'd1;
+    else if (zimt_is_settag(ins)) kind = 2'd2;
+    else                          return 6'd0;
+    if (zimt_exception(ins) != 8'h00) return 6'd0;
+    mseccfg = get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, CSR_MSECCFG);
+    mt      = mseccfg[35:34];
+    pmm     = mseccfg[33:32];
+    if (!mt[1]) return 6'd0;
+    tdata1 = get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, CSR_TDATA1);
+    if (!zimt_is_mcontrol6_addr(tdata1)) return 6'd0;
+    xsl = tdata1[1:0];
+    if (!(xsl inside {2'b01, 2'b10})) return 6'd0;
+    case (pmm)
+        2'b10:   addr = {7'd0, ins.current.rs1_val[56:0]};
+        2'b11:   addr = {16'd0, ins.current.rs1_val[47:0]};
+        default: addr = ins.current.rs1_val;
+    endcase
+    addr   = addr & ~64'hF;
+    tag_va = 64'(get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, 12'h7C4)) + (mt[0] ? (addr >> 4) : (addr >> 5));
+    tdata2 = get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, CSR_TDATA2);
+    if (64'(tdata2) == addr)        where = 2'd1;
+    else if (64'(tdata2) == tag_va) where = 2'd2;
+    else                            return 6'd0;
+    return {kind, xsl, where};
+endfunction
+
+// Non-CSR instruction classification for [mh]stateen0.MT gating (issue #141):
+// 1 gentag, 2 addtag, 3 checktag, 4 settag, 5 ld (non-sp), 6 sd (non-sp), 7 ld (sp), 8 sd (sp); 0 otherwise
+function automatic logic [3:0] zimt_stateen_instr(ins_t ins);
+    logic [31:0] insn = ins.current.insn;
+    if (zimt_is_gentag(ins))    return 4'd1;
+    if (zimt_is_addtag(ins))    return 4'd2;
+    if (zimt_is_checktag(ins))  return 4'd3;
+    if (zimt_is_settag(ins))    return 4'd4;
+    if (insn ==? LD)            return (insn[19:15] == 5'd2) ? 4'd7 : 4'd5;
+    if (insn ==? SD)            return (insn[19:15] == 5'd2) ? 4'd8 : 4'd6;
+    return 4'd0;
+endfunction
+
+// S-mode Sv39 stateen + VITT-range suppression test (Zimt_Sm_stateen_instr):
+// verifies actual VITT-range membership via zimt_vitt_page(zimt_vitt_range(ins), va):
+// 1 untagged page in first page of VITT range with mstateen0.MT=0 (no trap),
+// 2 tagged-data page immediately before VITT range with mstateen0.MT=0 (illegal instruction),
+// 3 untagged page in first page of VITT range with mstateen0.MT=1 (load access fault); 0 otherwise
+function automatic logic [1:0] zimt_stateen_paged(ins_t ins);
+    logic [31:0] insn = ins.current.insn;
+    logic [63:0] va;
+    logic [2:0]  vpage;
+    logic        m_mt;
+    logic [7:0]  exc;
+    if ((ins.prev.mode != 2'b01) || ins.prev.mode_virt || (insn !=? LD) || (insn[19:15] == 5'd2)) return 2'd0;
+    if ((zimt_atp_mode(ins, CSR_SATP) != 4'd8) || !zimt_mt_mode(ins)[1]) return 2'd0;
+    va    = zimt_vitt_masked(ins, ins.current.rs1_val + {{52{insn[31]}}, insn[31:20]});
+    vpage = zimt_vitt_page(zimt_vitt_range(ins), va);
+    m_mt  = get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, CSR_MSTATEEN0)[53];
+    exc   = zimt_exception(ins);
+    if ((vpage == 3'd1) && (va[38:12] == 27'h140841) && !m_mt && (exc == 8'h00)) return 2'd1;
+    if ((vpage == 3'd4) && (va[38:12] == 27'h140840) && !m_mt && (exc == 8'h42)) return 2'd2;
+    if ((vpage == 3'd1) && (va[38:12] == 27'h140841) &&  m_mt && (exc == 8'h45)) return 2'd3;
+    return 2'd0;
+endfunction
+
+// Fault-only-first vle64ff.v load-tag page fault in S-mode with Sv39 (issue #134):
+// requires vl_before = 2, vstart_before = 0, vstart_after = 0, exact VA and tag_va in stval for element 0:
+// 1 element 0 load-tag page fault (cause 13, stval = mc_tag_va, vl = 2 unchanged),
+// 2 element 1 unmasked load-tag page fault (no trap, vl trimmed to 1),
+// 3 element 1 masked-off over unmapped tag page (no trap, vl = 2 unchanged); 0 otherwise
+function automatic logic [1:0] zimt_vleff_tag_fault(ins_t ins);
+    logic [31:0] insn = ins.current.insn;
+    logic [63:0] va, tag_va;
+    logic [1:0]  mt;
+    logic [7:0]  exc;
+    if ((ins.prev.mode != 2'b01) || ins.prev.mode_virt || (insn !=? VLE64FF_V) || (insn[31:29] != 3'd0)) return 2'd0;
+    mt = zimt_mt_mode(ins);
+    if ((zimt_atp_mode(ins, CSR_SATP) != 4'd8) || !mt[1]) return 2'd0;
+    if ((get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, CSR_VL) != 'd2) ||
+        (get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, CSR_VSTART) != 'd0) ||
+        (get_csr_val(ins.hart, ins.issue, `SAMPLE_AFTER, CSR_VSTART) != 'd0))
+        return 2'd0;
+    va     = zimt_vitt_masked(ins, ins.current.rs1_val);
+    tag_va = 64'(get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, 12'h5C2)) + (mt[0] ? (va >> 4) : (va >> 5));
+    exc    = zimt_exception(ins);
+    if ((va[38:0] == {`ZIMT_MTAG_VPN, 12'h000}) && (exc == 8'h4D) && (zimt_trap_tval(ins) == tag_va) &&
+        (get_csr_val(ins.hart, ins.issue, `SAMPLE_AFTER, CSR_VL) == 'd2))
+        return 2'd1;
+    if ((va[38:0] == {`ZIMT_MTAG_VPN - 27'd1, 12'hFF8}) && (exc == 8'h00)) begin
+        if (insn[25] && (get_csr_val(ins.hart, ins.issue, `SAMPLE_AFTER, CSR_VL) == 'd1))
+            return 2'd2;
+        if (!insn[25] && (get_csr_val(ins.hart, ins.issue, `SAMPLE_AFTER, CSR_VL) == 'd2))
+            return 2'd3;
+    end
+    return 2'd0;
 endfunction
 
 // The set and clear forms of a CSR access: 1 csrrs and 2 csrrc with rs1 != x0, 3 csrrwi, 4 csrrsi and 5 csrrci with
@@ -870,11 +1035,12 @@ covergroup Zimt_Sm_cg with function sample(ins_t ins);
     cp_settag_mt_disabled_rs1:    cross priv_mode_m, mt_disabled, settag_rs1;
     cp_mop_rr_not_zimt:           cross priv_mode_m, mt_disabled, mop_rr_not_zimt;
 
-    // CSRs written in M-mode: menvcfg exists only with U-mode, and menvmtagexclude and medeleg only with S-mode
+    // CSRs written in M-mode: menvcfg.MT_MODE, menvmtagexclude and medeleg apply only to S/HS-mode (issue #143:
+    // menvcfg.MT_MODE may be read-only zero on an M+U hart without S-mode)
     mt_mode_csr_m: coverpoint ins.current.insn[31:20] {
         type_option.weight = 0;
         bins mseccfg = {CSR_MSECCFG};
-`ifdef U_SUPPORTED
+`ifdef S_SUPPORTED
         bins menvcfg = {CSR_MENVCFG};
 `endif
     }
@@ -1019,6 +1185,21 @@ covergroup Zimt_Sm_cg with function sample(ins_t ins);
 `endif
 `endif
 `endif
+    // On an M+U hart without S-mode (issue #143), M-mode MPRV = 1 with MPP = U has effective privilege U, where
+    // memory tagging is disabled (xMT_MODE = 00) even with mseccfg.MT_MODE enabled: ld and sd are unchecked
+`ifdef U_SUPPORTED
+`ifndef S_SUPPORTED
+`ifdef ZIMT_NO_M_VITT_RANGE
+    mprv_u_no_s: coverpoint zimt_mprv_mpp(ins)
+        iff ((zimt_checked_access(ins) inside {5'd3, 5'd11}) && (ins.current.insn[19:15] != 5'd2) &&
+             !zimt_mstatus_mtag_i(ins) && (zimt_exception(ins) == 8'h00)) {
+        type_option.weight = 0;
+        bins mprv_u = {4'b1000};
+    }
+    cp_mprv_u_no_s_unchecked:      cross priv_mode_m, mt_enabled, mprv_u_no_s, checked_load_store;
+`endif
+`endif
+`endif
     // MPRV with MPV = 1: loads and stores are checked with VS-mode's or VU-mode's MT_MODE and tag table, with Bare
     // translation
 `ifdef H_SUPPORTED
@@ -1073,31 +1254,69 @@ covergroup Zimt_Sm_cg with function sample(ins_t ins);
         bins vle64ff_v  = {8'hC5};
 `endif
     }
-    // ...and a load address trigger on the tag byte of its chunk does not match the tag loads of the tag check: none
-    // with the matching pointer tag, a software-check exception with a mismatching one
-    trigger_tag_load: coverpoint zimt_trigger(ins) {
+    // ...and per riscv-memory-tagging issue #142 (Q1: Option B), a load address trigger on the tag byte (mc_tag_va)
+    // matches the load tag operation of checked regular loads and stores (breakpoint with mtval = mc_tag_va, outcome 1)
+    trigger_tag_load: coverpoint zimt_trigger(ins) iff (zimt_trigger_xsl(ins) == 2'b01) {
         type_option.weight = 0;
-        bins ld_match          = {8'h18};
-        bins ld_mismatch       = {8'h1A};
-        bins sd_match          = {8'h28};
-        bins sd_mismatch       = {8'h2A};
+        bins ld       = {8'h19};
+        bins sd       = {8'h29};
 `ifdef ZALRSC_SUPPORTED
-        bins lr_d_match        = {8'h38};
-        bins sc_d_match        = {8'h48};
+        bins lr_d     = {8'h39};
+        bins sc_d     = {8'h49};
 `endif
 `ifdef ZAAMO_SUPPORTED
-        bins amoadd_d_match    = {8'h58};
-        bins amoadd_d_mismatch = {8'h5A};
+        bins amoadd_d = {8'h59};
 `endif
 `ifdef ZICBOZ_SUPPORTED
-        bins cbo_zero_match    = {8'h68};
+        bins cbo_zero = {8'h69};
 `endif
 `ifdef V_SUPPORTED
-        bins vse64_v_match     = {8'h98};
+        bins vle64_v  = {8'h89};
+        bins vse64_v  = {8'h99};
 `endif
     }
-    cp_trigger_before_check:       cross priv_mode_m, trigger_before_check;
-    cp_trigger_tag_load:           cross priv_mode_m, trigger_tag_load;
+    // A store address trigger on mc_tag_va does NOT match load tag operations (no exception, outcome 0)
+    trigger_tag_store_no_match: coverpoint zimt_trigger(ins) iff (zimt_trigger_xsl(ins) == 2'b10) {
+        type_option.weight = 0;
+        bins ld = {8'h18};
+        bins sd = {8'h28};
+    }
+    // Unchecked accesses (MTAG_I = 1, sp-relative) perform no load tag and do not match load triggers at mc_tag_va
+    trigger_unchecked_tag: coverpoint zimt_trigger_unchecked(ins) {
+        type_option.weight = 0;
+        bins mtag_i = {2'd1};
+        bins sp     = {2'd2};
+    }
+    cp_trigger_before_check:        cross priv_mode_m, trigger_before_check;
+    cp_trigger_tag_load:            cross priv_mode_m, trigger_tag_load;
+    cp_trigger_tag_store_no_match:  cross priv_mode_m, trigger_tag_store_no_match;
+    cp_trigger_unchecked_tag:       cross priv_mode_m, trigger_unchecked_tag;
+`ifdef V_SUPPORTED
+    trigger_vleff_elem1: coverpoint zimt_trigger_vleff_elem1(ins) {
+        type_option.weight = 0;
+        bins elem1_breakpoint = {1'b1};
+    }
+    cp_trigger_tag_load_vleff_elem1: cross priv_mode_m, trigger_vleff_elem1;
+`endif
+`ifdef SMVATAG_SUPPORTED
+`ifdef SMMPM_SUPPORTED
+`ifdef ZIMT_NO_M_VITT_RANGE
+    // Per issue #142 (Q2: Option A), checktag and settag never match load or store triggers at va or mc_tag_va
+    trigger_tag_ops: coverpoint zimt_trigger_tag_op(ins) {
+        type_option.weight = 0;
+        bins checktag_load_va      = {{2'd1, 2'd1, 2'd1}};
+        bins checktag_store_va     = {{2'd1, 2'd2, 2'd1}};
+        bins checktag_load_tag_va  = {{2'd1, 2'd1, 2'd2}};
+        bins checktag_store_tag_va = {{2'd1, 2'd2, 2'd2}};
+        bins settag_load_va        = {{2'd2, 2'd1, 2'd1}};
+        bins settag_store_va       = {{2'd2, 2'd2, 2'd1}};
+        bins settag_load_tag_va    = {{2'd2, 2'd1, 2'd2}};
+        bins settag_store_tag_va   = {{2'd2, 2'd2, 2'd2}};
+    }
+    cp_trigger_tag_ops:            cross priv_mode_m, trigger_tag_ops;
+`endif
+`endif
+`endif
 `ifdef ZAAMO_SUPPORTED
     // An AMO is a load and a store for triggers: a load trigger and a store trigger on a mismatching amoadd.d
     trigger_amo: coverpoint zimt_trigger(ins) {
@@ -1377,6 +1596,124 @@ covergroup Zimt_Sm_cg with function sample(ins_t ins);
     // and reads 0 once mstateen0.MT is cleared while it is 1
     cp_hstateen0_mt_masked: cross priv_mode_m, hstateen0_csr, hstateen0_mt_masked_read;
 `endif
+    // Non-CSR instructions that implicitly read gated Zimt/Svatag CSRs (Zimt_Sm_stateen_instr; issue #141)
+    stateen_disabled_instr: coverpoint zimt_stateen_instr(ins) {
+        type_option.weight = 0;
+        bins gentag   = {4'd1};
+        bins addtag   = {4'd2};
+        bins checktag = {4'd3};
+        bins settag   = {4'd4};
+        bins ld       = {4'd5};
+        bins sd       = {4'd6};
+    }
+    stateen_gentag_op: coverpoint zimt_stateen_instr(ins) {
+        type_option.weight = 0;
+        bins gentag = {4'd1};
+    }
+    stateen_addtag_op: coverpoint zimt_stateen_instr(ins) {
+        type_option.weight = 0;
+        bins addtag = {4'd2};
+    }
+`ifdef H_SUPPORTED
+    cp_stateen_mt_disabled_instr: cross priv_mode_hs_vs_u_vu, mt_disabled, mstateen0_mt_off, stateen_disabled_instr, stateen_mt_no_trap;
+`else
+    cp_stateen_mt_disabled_instr: cross priv_mode_s_u, mt_disabled, mstateen0_mt_off, stateen_disabled_instr, stateen_mt_no_trap;
+`endif
+`ifdef ZIMT_NO_BARE_VITT_RANGE
+    cp_stateen_mt_gentag_s_off:   cross priv_mode_s, mt_tag4, mstateen0_mt_off, stateen_gentag_op, stateen_mt_no_trap;
+    cp_stateen_mt_gentag_u_off:   cross priv_mode_u, mt_tag4, mstateen0_mt_off, stateen_gentag_op, stateen_mt_illegal;
+    cp_stateen_mt_gentag_u_on:    cross priv_mode_u, mt_tag4, mstateen0_mt_on, stateen_gentag_op, stateen_mt_no_trap;
+`ifdef H_SUPPORTED
+    cp_stateen_mt_gentag_vs_off:  cross priv_mode_vs, mt_tag4, stateen_mt_m0, stateen_gentag_op, stateen_mt_illegal;
+    cp_stateen_mt_gentag_vs_on:   cross priv_mode_vs, mt_tag4, stateen_mt_m1, stateen_gentag_op, stateen_mt_no_trap;
+    cp_stateen_mt_gentag_vu_off:  cross priv_mode_vu, mt_tag4, stateen_mt_m0, stateen_gentag_op, stateen_mt_illegal;
+    cp_stateen_mt_gentag_vu_hoff: cross priv_mode_vu, mt_tag4, stateen_mt_h_off, stateen_gentag_op, stateen_mt_virtual;
+    cp_stateen_mt_gentag_vu_on:   cross priv_mode_vu, mt_tag4, stateen_mt_h_on, stateen_gentag_op, stateen_mt_no_trap;
+    cp_stateen_mt_addtag:         cross priv_mode_hs_vs_u_vu, mt_tag4, stateen_mt_state, stateen_addtag_op, stateen_mt_no_trap;
+`else
+    cp_stateen_mt_addtag:         cross priv_mode_s_u, mt_tag4, mstateen0_mt, stateen_addtag_op, stateen_mt_no_trap;
+`endif
+`ifdef SVATAG_SUPPORTED
+    stateen_tagop_checked: coverpoint zimt_stateen_instr(ins) {
+        type_option.weight = 0;
+        bins checktag = {4'd3};
+        bins settag   = {4'd4};
+        bins ld       = {4'd5};
+        bins sd       = {4'd6};
+    }
+    stateen_tagop_sp: coverpoint zimt_stateen_instr(ins) iff (ins.current.rs1_val[63:60] != 4'd0) {
+        type_option.weight = 0;
+        bins ld_sp = {4'd7};
+        bins sd_sp = {4'd8};
+    }
+`ifdef SMNPM_SUPPORTED
+    cp_stateen_mt_tagop_s_off:    cross priv_mode_s, mt_tag4, mstateen0_mt_off, stateen_tagop_checked, stateen_mt_illegal;
+    cp_stateen_mt_tagop_s_on:     cross priv_mode_s, mt_tag4, mstateen0_mt_on, stateen_tagop_checked, stateen_mt_no_trap;
+    cp_stateen_mt_tagop_s_sp:     cross priv_mode_s, mt_tag4, mstateen0_mt_off, stateen_tagop_sp, stateen_mt_no_trap;
+    // M-mode MPRV = 1 with MPP = S (Bare, MTAG_I = 0, non-sp ld/sd) is never gated by mstateen0.MT = 0
+    stateen_mprv_s_access: coverpoint zimt_stateen_instr(ins)
+        iff (!zimt_mstatus_mtag_i(ins) && (zimt_mprv_mpp(ins) == 4'b1001) && (zimt_mprv_mt(ins) == 4'b10_00) &&
+             (zimt_atp_mode(ins, CSR_SATP) == 4'd0)) {
+        type_option.weight = 0;
+        bins ld = {4'd5};
+        bins sd = {4'd6};
+    }
+    cp_stateen_mt_mprv:           cross priv_mode_m, stateen_mprv_s_access, mstateen0_mt_off, checked_result;
+`endif
+`ifdef SSNPM_SUPPORTED
+    cp_stateen_mt_tagop_u_off:    cross priv_mode_u, mt_tag4, mstateen0_mt_off, stateen_tagop_checked, stateen_mt_illegal;
+    cp_stateen_mt_tagop_u_on:     cross priv_mode_u, mt_tag4, mstateen0_mt_on, stateen_tagop_checked, stateen_mt_no_trap;
+    cp_stateen_mt_tagop_u_sp:     cross priv_mode_u, mt_tag4, mstateen0_mt_off, stateen_tagop_sp, stateen_mt_no_trap;
+`ifdef H_SUPPORTED
+    cp_stateen_mt_tagop_v_off:    cross priv_mode_vs_vu, mt_tag4, stateen_mt_m0, stateen_tagop_checked, stateen_mt_illegal;
+    cp_stateen_mt_tagop_v_hoff:   cross priv_mode_vs_vu, mt_tag4, stateen_mt_h_off, stateen_tagop_checked, stateen_mt_virtual;
+    cp_stateen_mt_tagop_v_on:     cross priv_mode_vs_vu, mt_tag4, stateen_mt_h_on, stateen_tagop_checked, stateen_mt_no_trap;
+    cp_stateen_mt_tagop_v_sp:     cross priv_mode_vs_vu, mt_tag4, stateen_mt_state, stateen_tagop_sp, stateen_mt_no_trap;
+    // Checked HLV/HSV in HS-mode and HU-mode (V = 0): illegal with m0, allowed with m1_h0 (including mismatching
+    // hlv -> software check to prove tag checking is active); MTAG_I and HLVX unchecked with guest MT enabled
+    stateen_hlsv_op: coverpoint zimt_hlsv(ins) iff (!zimt_hstatus_mtag_i(ins) && (zimt_hlsv_mt_mode(ins) == 2'b10)) {
+        type_option.weight = 0;
+        bins hlv = {3'd1};
+        bins hsv = {3'd2};
+    }
+    stateen_hlsv_hlv: coverpoint zimt_hlsv(ins) iff (!zimt_hstatus_mtag_i(ins) && (zimt_hlsv_mt_mode(ins) == 2'b10)) {
+        type_option.weight = 0;
+        bins hlv = {3'd1};
+    }
+    stateen_mt_swcheck: coverpoint zimt_exception(ins) {
+        type_option.weight = 0;
+        bins software_check = {8'h52};
+    }
+    stateen_hlsv_unchecked: coverpoint {zimt_hlsv(ins), zimt_hstatus_mtag_i(ins)}
+        iff ((zimt_exception(ins) == 8'h00) && (zimt_hlsv_mt_mode(ins) == 2'b10)) {
+        type_option.weight = 0;
+        bins hlv_mtag_i = {{3'd1, 1'b1}};
+        bins hlvx       = {{3'd4, 1'b0}};
+    }
+    cp_stateen_mt_hlsv_hs_off:      cross priv_mode_hs, mstateen0_mt_off, stateen_hlsv_op, stateen_mt_illegal;
+    cp_stateen_mt_hlsv_hs_on:       cross priv_mode_hs, stateen_mt_h_off, stateen_hlsv_op, stateen_mt_no_trap;
+    cp_stateen_mt_hlsv_hs_mismatch: cross priv_mode_hs, stateen_mt_h_off, stateen_hlsv_hlv, stateen_mt_swcheck;
+    cp_stateen_mt_hlsv_unchecked:   cross priv_mode_hs, mstateen0_mt_off, stateen_hlsv_unchecked;
+    cp_stateen_mt_hlsv_hu_off:      cross priv_mode_u, mstateen0_mt_off, stateen_hlsv_op, stateen_mt_illegal;
+    cp_stateen_mt_hlsv_hu_on:       cross priv_mode_u, stateen_mt_h_off, stateen_hlsv_op, stateen_mt_no_trap;
+    cp_stateen_mt_hlsv_hu_mismatch: cross priv_mode_u, stateen_mt_h_off, stateen_hlsv_hlv, stateen_mt_swcheck;
+`endif
+`endif
+`endif
+`endif
+`ifdef SVATAG_SUPPORTED
+`ifdef SMNPM_SUPPORTED
+`ifdef SV39_SUPPORTED
+    stateen_paged: coverpoint zimt_stateen_paged(ins) {
+        type_option.weight = 0;
+        bins untagged_in_vitt_m0 = {2'd1};
+        bins tagged_m0_illegal   = {2'd2};
+        bins untagged_in_vitt_m1 = {2'd3};
+    }
+    cp_stateen_mt_paged:          cross priv_mode_s, stateen_paged;
+`endif
+`endif
+`endif
 `endif
 `endif
 
@@ -1448,6 +1785,37 @@ covergroup Zimt_S_cg with function sample(ins_t ins);
     cp_checked_regular_tagged_page: cross priv_mode_s, mt_enabled, regular_tagged_page, checked_regular, checked_regular_result;
     cp_unchecked_regular_page: cross priv_mode_s, mt_enabled, regular_unchecked_page, checked_regular;
 `endif
+`ifdef ZIMT_UNCHECKED_ACCESS
+    // Zicbom (cbo.clean/flush/inval) and Zicbop (prefetch.i/r/w) on a tagged-data page with a mismatching tag (issue #136)
+    unchecked_cmo_tagged_page: coverpoint zimt_unchecked_access(ins)
+        iff ((zimt_atp_mode(ins, CSR_SATP) != 4'd0) && (zimt_exception(ins) == 8'h00) &&
+             ((zimt_mt_mode(ins) == 2'b11) ? (ins.current.rs1_val[63:57] != 7'd0) : (ins.current.rs1_val[63:60] != 4'd0)) &&
+             (zimt_mtag_page(zimt_vitt_masked(ins, ins.current.rs1_val)) == 3'd1)) {
+        type_option.weight = 0;
+`ifdef ZICBOP_SUPPORTED
+        bins prefetch_i = {4'd8};
+        bins prefetch_r = {4'd1};
+        bins prefetch_w = {4'd2};
+`endif
+`ifdef ZICBOM_SUPPORTED
+        bins cbo_clean  = {4'd3};
+        bins cbo_flush  = {4'd4};
+        bins cbo_inval  = {4'd7};
+`endif
+    }
+    cp_unchecked_cmo_tagged_page: cross priv_mode_s, mt_enabled, unchecked_cmo_tagged_page;
+`endif
+`ifdef V_SUPPORTED
+    // Fault-only-first vle64ff.v load-tag page fault at element 0 (traps, vl unchanged), element 1 active (vl = 1)
+    // and element 1 masked off (vl = 2 unchanged; issue #134)
+    vleff_tag_fault: coverpoint zimt_vleff_tag_fault(ins) {
+        type_option.weight = 0;
+        bins elem0_fault   = {2'd1};
+        bins elem1_trimmed = {2'd2};
+        bins elem1_masked  = {2'd3};
+    }
+    cp_vleff_tag_fault: cross priv_mode_s, mt_enabled, vleff_tag_fault;
+`endif
 `ifdef ZAAMO_SUPPORTED
     cp_checked_regular_misaligned: cross priv_mode_s, mt_enabled, regular_tagged_page, regular_misaligned_paged;
 `endif
@@ -1488,7 +1856,7 @@ covergroup Zimt_S_cg with function sample(ins_t ins);
 `endif
     cp_checked_order:       cross priv_mode_s, mt_enabled, checked_satp_bare, checked_load_store, checked_order;
 `ifdef ZIMT_UNCHECKED_ACCESS
-    cp_unchecked_access:    cross priv_mode_s, mt_enabled, unchecked_access;
+    cp_unchecked_access:    cross priv_mode_s, mt_enabled, unchecked_satp_bare, unchecked_access;
 `endif
 `ifdef ZIMT_CHECKED_REGULAR
     cp_checked_regular:     cross priv_mode_s, mt_enabled, regular_satp_bare, checked_regular;
@@ -1522,6 +1890,27 @@ covergroup Zimt_U_cg with function sample(ins_t ins);
 
     // Access to the exclusion mask CSRs from U-mode
     cp_csr_access:         cross priv_mode_u, csr_access_op, mtagexclude_csr;
+
+    // On an M+U hart without S-mode (issue #143), memory tagging is unsupported and always disabled in U-mode even
+    // when M-mode sets menvcfg.MT_MODE, mmtagexclude and mvitt (require mmtagexclude0 != 0 so earlier _mt_disabled_tests
+    // cannot satisfy this coverpoint, while staying compatible with harts where menvcfg.MT_MODE is read-only zero)
+`ifndef S_SUPPORTED
+    u_no_s_instr: coverpoint zimt_stateen_instr(ins)
+        iff ((zimt_exception(ins) == 8'h00) &&
+             (get_csr_val(ins.hart, ins.issue, `SAMPLE_BEFORE, 12'h7C0)[15:0] != 16'h0) &&
+             (!zimt_is_gentag(ins) || (ins.current.rd_val == '0)) &&
+             (!zimt_is_addtag(ins) || (ins.current.rd_val == ins.current.rs1_val)) &&
+             (!((ins.current.insn ==? LD) || (ins.current.insn ==? SD)) || (ins.current.insn[19:15] != 5'd2))) {
+        type_option.weight = 0;
+        bins gentag   = {4'd1};
+        bins addtag   = {4'd2};
+        bins checktag = {4'd3};
+        bins settag   = {4'd4};
+        bins ld       = {4'd5};
+        bins sd       = {4'd6};
+    }
+    cp_u_no_s_mt_disabled: cross priv_mode_u, u_no_s_instr;
+`endif
 
     // Memory tagging enabled (senvcfg.MT_MODE = 10, or 11 with 7-bit tags), which needs S-mode, with Bare translation
 `ifdef S_SUPPORTED

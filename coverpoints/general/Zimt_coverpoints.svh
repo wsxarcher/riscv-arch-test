@@ -323,29 +323,47 @@
         bins c_swsp = {3'd3};
         bins c_sdsp = {3'd4};
     }
-    // The accesses that implicit tag checks do not cover (zimt_unchecked_access), whose pointer tags do not match: no
-    // exception. Prefetches, and in M-mode also cbo.clean, cbo.flush and HLV/HSV (whose VU-mode memory tagging,
-    // senvcfg.MT_MODE, is disabled there; M-mode's does not apply to them)
-    unchecked_access: coverpoint zimt_unchecked_access(ins) iff (zimt_exception(ins) == 8'h00) {
+    // The accesses that implicit tag checks do not cover (zimt_unchecked_access; issue #136), whose pointer tags do
+    // not match: no exception. Prefetches (prefetch.i/r/w) and Zicbom (cbo.clean/flush/inval) in all modes (with a
+    // nonzero width-appropriate pointer tag), and in M-mode also HLV/HSV (whose VU-mode memory tagging,
+    // senvcfg.MT_MODE, is disabled there; M-mode's does not apply)
+    unchecked_satp_bare: coverpoint (zimt_atp_mode(ins, CSR_SATP) == 4'd0) iff (zimt_unchecked_access(ins) != 4'd0) {
         type_option.weight = 0;
-`ifdef ZICBOP_SUPPORTED
-        bins prefetch_r = {3'd1};
-        bins prefetch_w = {3'd2};
-`endif
+        bins bare = {1'b1};
     }
-    unchecked_access_m: coverpoint zimt_unchecked_access(ins) iff (zimt_exception(ins) == 8'h00) {
+    unchecked_access: coverpoint zimt_unchecked_access(ins)
+        iff ((zimt_exception(ins) == 8'h00) &&
+             ((zimt_mt_mode(ins) == 2'b11) ? (ins.current.rs1_val[63:57] != 7'd0) : (ins.current.rs1_val[63:60] != 4'd0))) {
         type_option.weight = 0;
 `ifdef ZICBOP_SUPPORTED
-        bins prefetch_r = {3'd1};
-        bins prefetch_w = {3'd2};
+        bins prefetch_i = {4'd8};
+        bins prefetch_r = {4'd1};
+        bins prefetch_w = {4'd2};
 `endif
 `ifdef ZICBOM_SUPPORTED
-        bins cbo_clean = {3'd3};
-        bins cbo_flush = {3'd4};
+        bins cbo_clean  = {4'd3};
+        bins cbo_flush  = {4'd4};
+        bins cbo_inval  = {4'd7};
+`endif
+    }
+    unchecked_access_m: coverpoint zimt_unchecked_access(ins)
+        iff ((zimt_exception(ins) == 8'h00) &&
+             ((zimt_unchecked_access(ins) inside {4'd5, 4'd6}) ||
+              ((zimt_mt_mode(ins) == 2'b11) ? (ins.current.rs1_val[63:57] != 7'd0) : (ins.current.rs1_val[63:60] != 4'd0)))) {
+        type_option.weight = 0;
+`ifdef ZICBOP_SUPPORTED
+        bins prefetch_i = {4'd8};
+        bins prefetch_r = {4'd1};
+        bins prefetch_w = {4'd2};
+`endif
+`ifdef ZICBOM_SUPPORTED
+        bins cbo_clean  = {4'd3};
+        bins cbo_flush  = {4'd4};
+        bins cbo_inval  = {4'd7};
 `endif
 `ifdef H_SUPPORTED
-        bins hlv = {3'd5};
-        bins hsv = {3'd6};
+        bins hlv        = {4'd5};
+        bins hsv        = {4'd6};
 `endif
     }
     // The regular accesses that implicit tag checks cover besides loads and stores (zimt_regular_access): LR/SC, AMOs
